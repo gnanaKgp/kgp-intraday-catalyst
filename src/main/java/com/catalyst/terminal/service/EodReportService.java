@@ -31,6 +31,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
@@ -206,9 +207,9 @@ public class EodReportService {
 
         sb.append("=== FUNNEL SCAN SETUPS (GUARDRAILED & NON-GUARDRAILED) ===\n");
         sb.append(
-                "Guardrail Tag,Status,Entered (IST),Symbol,Company,Side,Composite Score,Catalyst Score,RVOL,LTP,Day Chg %,Entry,Stop Loss,Target,R:R,Qty,MFE %,MAE %,EOD Return %,Outcome,Guardrails Passed,Disqualification Reasons,Trigger\n");
+                "Guardrail Tag,Status,Filing Time (IST),Triggered (IST),Symbol,Company,Side,Composite Score,Catalyst Score,RVOL,LTP,Day Chg %,Trigger Price,Stop Loss,Target,R:R,Qty,MFE %,MAE %,EOD Return %,Outcome,Guardrails Passed,Disqualification Reasons,Trigger\n");
         if (data.funnelSetups().isEmpty()) {
-            sb.append("NONE,NONE,,No funnel setups evaluated today,,,,,,,,,,,,,,,,,,,\n");
+            sb.append("NONE,NONE,,,No funnel setups evaluated today,,,,,,,,,,,,,,,,,,,\n");
         } else {
             for (FunnelSetupRecord f : data.funnelSetups()) {
                 boolean passed = f.guardrails() != null && f.guardrails().passed();
@@ -216,11 +217,13 @@ public class EodReportService {
                 String status = data.topSymbols().contains(f.symbol())
                         ? "TOP_SETUP"
                         : (passed ? "PASS_BELOW_75" : "FILTERED");
-                String evalTime = f.evaluatedAt() != null ? f.evaluatedAt().format(FUNNEL_TIME_FMT) : "";
+                String filingTime = f.evaluatedAt() != null ? f.evaluatedAt().format(FUNNEL_TIME_FMT) : "";
+                String triggerTime = f.triggerTimeIst() != null ? f.triggerTimeIst().format(FUNNEL_TIME_FMT) : "";
                 String reasons = (f.guardrails() != null && f.guardrails().disqualificationReasons() != null)
                         ? String.join("; ", f.guardrails().disqualificationReasons())
                         : "";
-                double entry = f.executionPlan() != null ? f.executionPlan().entry() : 0.0;
+                double entry = f.triggerPrice() > 0 ? f.triggerPrice()
+                        : (f.executionPlan() != null ? f.executionPlan().entry() : 0.0);
                 double sl = f.executionPlan() != null ? f.executionPlan().stopLoss() : 0.0;
                 double target = f.executionPlan() != null ? f.executionPlan().target() : 0.0;
                 double rr = f.executionPlan() != null ? f.executionPlan().rrRatio() : 0.0;
@@ -229,7 +232,8 @@ public class EodReportService {
 
                 sb.append(guardrailTag).append(',')
                         .append(status).append(',')
-                        .append(evalTime).append(',')
+                        .append(filingTime).append(',')
+                        .append(triggerTime).append(',')
                         .append(csvEsc(f.symbol())).append(',')
                         .append(csvEsc(f.companyName())).append(',')
                         .append(f.side() != null ? f.side().name() : "").append(',')
@@ -307,10 +311,10 @@ public class EodReportService {
                     "1. FUNNEL SCAN SETUPS ([GRD] = Guardrails Passed | [NO-GRD] = Non-Guardrailed / Filtered)", 11,
                     true);
             writer.writeLine(
-                    String.format("%-8s %-4s %-11s %-11s %-5s %5s %4s %5s %8s %8s %8s %4s %6s %6s %6s %-4s  %s",
-                            "GRD_TAG", "RANK", "ENTERED", "SYMBOL", "SIDE", "COMP", "CAT", "RVOL", "ENTRY", "SL",
+                    String.format("%-8s %-4s %-11s %-11s %-10s %-5s %5s %4s %5s %8s %8s %8s %4s %6s %6s %6s %-4s  %s",
+                            "GRD_TAG", "RANK", "FILING_TM", "TRIG_TM", "SYMBOL", "SIDE", "COMP", "CAT", "RVOL", "TRIG_PX", "SL",
                             "TARGET", "RR", "MFE%", "MAE%", "EOD%", "OUT", "REASON / TRIGGER"),
-                    7.5f, true);
+                    7.0f, true);
             if (data.funnelSetups().isEmpty()) {
                 writer.writeLine("No funnel setups evaluated today.", 9, false);
             } else {
@@ -318,8 +322,10 @@ public class EodReportService {
                     boolean passed = f.guardrails() != null && f.guardrails().passed();
                     String grdTag = passed ? "[GRD]" : "[NO-GRD]";
                     String rankTag = data.topSymbols().contains(f.symbol()) ? "TOP" : (passed ? "PASS" : "FILT");
-                    String evalTime = f.evaluatedAt() != null ? f.evaluatedAt().format(FUNNEL_TIME_FMT) : "-- --:--";
-                    double entry = f.executionPlan() != null ? f.executionPlan().entry() : 0.0;
+                    String filingTime = f.evaluatedAt() != null ? f.evaluatedAt().format(FUNNEL_TIME_FMT) : "-- --:--";
+                    String trigTime = f.triggerTimeIst() != null ? f.triggerTimeIst().format(FUNNEL_TIME_FMT) : "-- --:--";
+                    double entry = f.triggerPrice() > 0 ? f.triggerPrice()
+                            : (f.executionPlan() != null ? f.executionPlan().entry() : 0.0);
                     double sl = f.executionPlan() != null ? f.executionPlan().stopLoss() : 0.0;
                     double target = f.executionPlan() != null ? f.executionPlan().target() : 0.0;
                     double rr = f.executionPlan() != null ? f.executionPlan().rrRatio() : 0.0;
@@ -334,12 +340,12 @@ public class EodReportService {
                                     ? String.join("; ", f.guardrails().disqualificationReasons())
                                     : (f.technicalTrigger() != null ? f.technicalTrigger() : "PASS");
                     String line = String.format(
-                            "%-8s %-4s %-11s %-11s %-5s %5.1f %4d %5.1f %8.2f %8.2f %8.2f %4.1f %6s %6s %6s %-4s  %s",
-                            grdTag, rankTag, evalTime, safeClip(f.symbol(), 11),
+                            "%-8s %-4s %-11s %-11s %-10s %-5s %5.1f %4d %5.1f %8.2f %8.2f %8.2f %4.1f %6s %6s %6s %-4s  %s",
+                            grdTag, rankTag, filingTime, trigTime, safeClip(f.symbol(), 10),
                             f.side() != null ? f.side().name() : "-",
                             f.compositeScore(), f.catalystScore(), f.rvol(),
-                            entry, sl, target, rr, mfe, mae, eod, outTag, safeClip(notes, 32));
-                    writer.writeLine(line, 7.5f, false);
+                            entry, sl, target, rr, mfe, mae, eod, outTag, safeClip(notes, 28));
+                    writer.writeLine(line, 7.0f, false);
                 }
             }
 
@@ -375,9 +381,10 @@ public class EodReportService {
                 || f.securityId() == null || f.securityId().isBlank()) {
             return FunnelOutcome.EMPTY;
         }
-        double entry = (f.executionPlan() != null && f.executionPlan().entry() > 0)
-                ? f.executionPlan().entry()
-                : f.ltp();
+        double entry = f.triggerPrice() > 0 ? f.triggerPrice()
+                : ((f.executionPlan() != null && f.executionPlan().entry() > 0)
+                        ? f.executionPlan().entry()
+                        : f.ltp());
         if (entry <= 0) {
             return FunnelOutcome.EMPTY;
         }
@@ -404,13 +411,14 @@ public class EodReportService {
             return FunnelOutcome.EMPTY;
         }
 
-        long fromEpoch = (f.evaluatedAt() != null && f.evaluatedAt().toLocalDate().equals(date))
-                ? f.evaluatedAt().atZone(IST).toEpochSecond()
+        LocalDateTime trigTime = f.triggerTimeIst() != null ? f.triggerTimeIst() : f.evaluatedAt();
+        long fromEpoch = (trigTime != null && trigTime.toLocalDate().equals(date))
+                ? trigTime.atZone(IST).toEpochSecond()
                 : date.atTime(9, 15).atZone(IST).toEpochSecond();
         long cutoffEpoch = date.atTime(15, 15).atZone(IST).toEpochSecond();
 
         List<Candle> forwardBars = sessionBars.stream()
-                .filter(c -> c.timestampEpoch() >= fromEpoch && c.timestampEpoch() <= cutoffEpoch)
+                .filter(c -> c.timestampEpoch() > fromEpoch && c.timestampEpoch() <= cutoffEpoch)
                 .toList();
         if (forwardBars.isEmpty()) {
             forwardBars = sessionBars;

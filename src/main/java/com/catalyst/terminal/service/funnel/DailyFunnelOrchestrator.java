@@ -62,6 +62,7 @@ public class DailyFunnelOrchestrator {
     private final TelegramAlertService telegramAlertService;
 
     private final Map<String, FunnelCandidate> candidates = new ConcurrentHashMap<>();
+    private final Map<String, TriggerSnapshot> firstTriggers = new ConcurrentHashMap<>();
     private final Set<String> seenBseUids = ConcurrentHashMap.newKeySet();
     private final Set<String> alertedToday = ConcurrentHashMap.newKeySet();
     private final AtomicReference<List<FunnelSetupRecord>> topSetups = new AtomicReference<>(List.of());
@@ -407,6 +408,12 @@ public class DailyFunnelOrchestrator {
             double dayChgPct = prevClose > 0 ? TechnicalIndicatorService.round2(((ltp - prevClose) / prevClose) * 100.0) : 0.0;
             String trigger = buildTechnicalTrigger(side, ltp, vwap, orh, orl, rvol);
 
+            LocalDateTime nowIst = LocalDateTime.now(IST);
+            TriggerSnapshot lockedTrigger = resolveOrLockTrigger(today, cand.symbol(), side, ltp, guardEval.executionPlan(), nowIst);
+            double triggerPrice = lockedTrigger != null ? lockedTrigger.triggerPrice() : TechnicalIndicatorService.round2(ltp);
+            LocalDateTime triggerTimeIst = lockedTrigger != null ? lockedTrigger.triggerTimeIst() : null;
+            ExecutionPlan finalPlan = buildLockedExecutionPlan(guardEval.executionPlan(), lockedTrigger);
+
             evaluated.add(new FunnelSetupRecord(
                     cand.symbol(),
                     secId,
@@ -430,8 +437,10 @@ public class DailyFunnelOrchestrator {
                     TechnicalIndicatorService.round2(stock5mRet - sector5mRet),
                     breakdown,
                     guardEval.status(),
-                    guardEval.executionPlan(),
-                    cand.enteredAt() != null ? cand.enteredAt() : LocalDateTime.now(IST)
+                    finalPlan,
+                    cand.enteredAt() != null ? cand.enteredAt() : nowIst,
+                    triggerPrice,
+                    triggerTimeIst
             ));
         }
 
@@ -591,6 +600,85 @@ public class DailyFunnelOrchestrator {
             }
         }
     }
+
+    private TriggerSnapshot resolveOrLockTrigger(
+            LocalDate sessionDate,
+            String symbol,
+            TradeSide side,
+            double ltp,
+            ExecutionPlan plan,
+            LocalDateTime nowIst
+    ) {
+        if (side == null || side == TradeSide.NONE || ltp <= 0) {
+            return null;
+        }
+        String key = sessionDate + "_" + symbol;
+        TriggerSnapshot existing = firstTriggers.get(key);
+        if (existing != null && existing.triggerPrice() > 0) {
+            return existing;
+        }
+        if (funnelSetupRepository != null) {
+            var dbExisting = funnelSetupRepository.findPreservedTrigger(sessionDate, symbol);
+            if (dbExisting.isPresent() && dbExisting.get().triggerPrice() != null && dbExisting.get().triggerPrice() > 0) {
+                var p = dbExisting.get();
+                TriggerSnapshot restored = new TriggerSnapshot(
+                        p.triggerPrice(),
+                        p.triggerTimeIst() != null ? p.triggerTimeIst() : nowIst,
+                        p.stopLoss() != null ? p.stopLoss() : (plan != null ? plan.stopLoss() : 0.0),
+                        p.targetPrice() != null ? p.targetPrice() : (plan != null ? plan.target() : 0.0),
+                        p.quantity() != null ? p.quantity() : (plan != null ? plan.quantity() : 0)
+                );
+                firstTriggers.put(key, restored);
+                return restored;
+            }
+        }
+        LocalTime t = nowIst.toLocalTime();
+        boolean marketWindow = !t.isBefore(LocalTime.of(9, 30)) && !t.isAfter(LocalTime.of(15, 15));
+        if (!marketWindow) {
+            return null;
+        }
+        TriggerSnapshot created = new TriggerSnapshot(
+                TechnicalIndicatorService.round2(ltp),
+                nowIst,
+                plan != null ? plan.stopLoss() : 0.0,
+                plan != null ? plan.target() : 0.0,
+                plan != null ? plan.quantity() : 0
+        );
+        firstTriggers.put(key, created);
+        return created;
+    }
+
+    private ExecutionPlan buildLockedExecutionPlan(ExecutionPlan currentPlan, TriggerSnapshot locked) {
+        if (currentPlan == null || locked == null || locked.triggerPrice() <= 0) {
+            return currentPlan;
+        }
+        double entry = locked.triggerPrice();
+        double sl = locked.stopLoss() > 0 ? locked.stopLoss() : currentPlan.stopLoss();
+        double target = locked.targetPrice() > 0 ? locked.targetPrice() : currentPlan.target();
+        int qty = locked.quantity() > 0 ? locked.quantity() : currentPlan.quantity();
+        double riskPerShare = Math.abs(entry - sl);
+        double rewardPerShare = Math.abs(target - entry);
+        double rr = riskPerShare > 0 ? TechnicalIndicatorService.round2(rewardPerShare / riskPerShare) : currentPlan.rrRatio();
+        return new ExecutionPlan(
+                currentPlan.side(),
+                entry,
+                sl,
+                target,
+                qty,
+                currentPlan.riskInr(),
+                TechnicalIndicatorService.round2(riskPerShare),
+                TechnicalIndicatorService.round2(rewardPerShare),
+                rr
+        );
+    }
+
+    private record TriggerSnapshot(
+            double triggerPrice,
+            LocalDateTime triggerTimeIst,
+            double stopLoss,
+            double targetPrice,
+            int quantity
+    ) {}
 
     private record FunnelCandidate(
             String symbol,

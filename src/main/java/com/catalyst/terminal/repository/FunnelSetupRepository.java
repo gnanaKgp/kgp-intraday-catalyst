@@ -11,8 +11,10 @@ import org.springframework.stereotype.Repository;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Persists ranked intraday funnel setups for post-market audit and win-rate/R:R review.
@@ -52,8 +54,12 @@ public class FunnelSetupRepository {
                 disqualification_reasons VARCHAR(1024),
                 why_moving VARCHAR(512),
                 technical_trigger VARCHAR(512),
-                evaluated_at TIMESTAMP NOT NULL
+                evaluated_at TIMESTAMP NOT NULL,
+                trigger_price DOUBLE,
+                trigger_time_ist TIMESTAMP
             );
+            ALTER TABLE funnel_setups ADD COLUMN IF NOT EXISTS trigger_price DOUBLE;
+            ALTER TABLE funnel_setups ADD COLUMN IF NOT EXISTS trigger_time_ist TIMESTAMP;
             CREATE INDEX IF NOT EXISTS idx_fs_session_date ON funnel_setups(session_date);
             CREATE INDEX IF NOT EXISTS idx_fs_symbol ON funnel_setups(symbol);
         """);
@@ -62,43 +68,138 @@ public class FunnelSetupRepository {
 
     public void saveSnapshot(List<FunnelSetupRecord> setups) {
         if (setups == null || setups.isEmpty()) return;
+        ZoneId ist = ZoneId.of("Asia/Kolkata");
         for (FunnelSetupRecord s : setups) {
             ExecutionPlan p = s.executionPlan();
-            LocalDateTime evalAt = s.evaluatedAt() != null ? s.evaluatedAt() : LocalDateTime.now();
+            LocalDateTime evalAt = s.evaluatedAt() != null ? s.evaluatedAt() : LocalDateTime.now(ist);
+            LocalDate sessionDate = s.triggerTimeIst() != null
+                    ? s.triggerTimeIst().toLocalDate()
+                    : LocalDate.now(ist);
+            java.sql.Date sqlSessionDate = java.sql.Date.valueOf(sessionDate);
+
             String reasons = s.guardrails() != null && s.guardrails().disqualificationReasons() != null
                     ? String.join("; ", s.guardrails().disqualificationReasons())
                     : "";
-            jdbcTemplate.update("""
-                INSERT INTO funnel_setups (
-                    session_date, symbol, company_name, sector, side, composite_score, catalyst_score,
-                    ltp, rvol, atr14, atr_multiple, entry_price, stop_loss, target_price, quantity, rr_ratio,
-                    guardrails_passed, disqualification_reasons, why_moving, technical_trigger, evaluated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-                    java.sql.Date.valueOf(evalAt.toLocalDate()),
-                    s.symbol(),
-                    trunc(s.companyName(), 255),
-                    trunc(s.sector(), 32),
-                    s.side().name(),
-                    s.compositeScore(),
-                    s.catalystScore(),
-                    s.ltp(),
-                    s.rvol(),
-                    s.guardrails() != null ? s.guardrails().atr14() : 0.0,
-                    s.guardrails() != null ? s.guardrails().atrMultiple() : 0.0,
-                    p != null ? p.entry() : null,
-                    p != null ? p.stopLoss() : null,
-                    p != null ? p.target() : null,
-                    p != null ? p.quantity() : null,
-                    p != null ? p.rrRatio() : null,
-                    s.guardrails() != null && s.guardrails().passed(),
-                    trunc(reasons, 1024),
-                    trunc(s.whyMoving(), 512),
-                    trunc(s.technicalTrigger(), 512),
-                    Timestamp.valueOf(evalAt)
-            );
+
+            Optional<PreservedTrigger> existingOpt = findPreservedTrigger(sessionDate, s.symbol());
+            if (existingOpt.isPresent()) {
+                PreservedTrigger existing = existingOpt.get();
+                boolean hasTrigger = existing.triggerPrice() != null && existing.triggerPrice() > 0;
+                double triggerPrice = hasTrigger ? existing.triggerPrice() : s.triggerPrice();
+                LocalDateTime triggerTime = hasTrigger && existing.triggerTimeIst() != null
+                        ? existing.triggerTimeIst()
+                        : s.triggerTimeIst();
+                Double entry = hasTrigger ? triggerPrice : (p != null ? p.entry() : null);
+                Double sl = hasTrigger && existing.stopLoss() != null ? existing.stopLoss() : (p != null ? p.stopLoss() : null);
+                Double target = hasTrigger && existing.targetPrice() != null ? existing.targetPrice() : (p != null ? p.target() : null);
+                Integer qty = hasTrigger && existing.quantity() != null ? existing.quantity() : (p != null ? p.quantity() : null);
+
+                jdbcTemplate.update("""
+                    UPDATE funnel_setups SET
+                        company_name = ?, sector = ?, side = ?, composite_score = ?, catalyst_score = ?,
+                        ltp = ?, rvol = ?, atr14 = ?, atr_multiple = ?,
+                        entry_price = ?, stop_loss = ?, target_price = ?, quantity = ?, rr_ratio = ?,
+                        guardrails_passed = ?, disqualification_reasons = ?, why_moving = ?, technical_trigger = ?,
+                        evaluated_at = ?, trigger_price = ?, trigger_time_ist = ?
+                    WHERE id = ?
+                """,
+                        trunc(s.companyName(), 255),
+                        trunc(s.sector(), 32),
+                        s.side().name(),
+                        s.compositeScore(),
+                        s.catalystScore(),
+                        s.ltp(),
+                        s.rvol(),
+                        s.guardrails() != null ? s.guardrails().atr14() : 0.0,
+                        s.guardrails() != null ? s.guardrails().atrMultiple() : 0.0,
+                        entry,
+                        sl,
+                        target,
+                        qty,
+                        p != null ? p.rrRatio() : null,
+                        s.guardrails() != null && s.guardrails().passed(),
+                        trunc(reasons, 1024),
+                        trunc(s.whyMoving(), 512),
+                        trunc(s.technicalTrigger(), 512),
+                        Timestamp.valueOf(evalAt),
+                        triggerPrice > 0 ? triggerPrice : null,
+                        triggerTime != null ? Timestamp.valueOf(triggerTime) : null,
+                        existing.id()
+                );
+            } else {
+                jdbcTemplate.update("""
+                    INSERT INTO funnel_setups (
+                        session_date, symbol, company_name, sector, side, composite_score, catalyst_score,
+                        ltp, rvol, atr14, atr_multiple, entry_price, stop_loss, target_price, quantity, rr_ratio,
+                        guardrails_passed, disqualification_reasons, why_moving, technical_trigger, evaluated_at,
+                        trigger_price, trigger_time_ist
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                        sqlSessionDate,
+                        s.symbol(),
+                        trunc(s.companyName(), 255),
+                        trunc(s.sector(), 32),
+                        s.side().name(),
+                        s.compositeScore(),
+                        s.catalystScore(),
+                        s.ltp(),
+                        s.rvol(),
+                        s.guardrails() != null ? s.guardrails().atr14() : 0.0,
+                        s.guardrails() != null ? s.guardrails().atrMultiple() : 0.0,
+                        p != null ? p.entry() : null,
+                        p != null ? p.stopLoss() : null,
+                        p != null ? p.target() : null,
+                        p != null ? p.quantity() : null,
+                        p != null ? p.rrRatio() : null,
+                        s.guardrails() != null && s.guardrails().passed(),
+                        trunc(reasons, 1024),
+                        trunc(s.whyMoving(), 512),
+                        trunc(s.technicalTrigger(), 512),
+                        Timestamp.valueOf(evalAt),
+                        s.triggerPrice() > 0 ? s.triggerPrice() : null,
+                        s.triggerTimeIst() != null ? Timestamp.valueOf(s.triggerTimeIst()) : null
+                );
+            }
         }
     }
+
+    public Optional<PreservedTrigger> findPreservedTrigger(LocalDate sessionDate, String symbol) {
+        List<PreservedTrigger> rows = jdbcTemplate.query("""
+            SELECT id, trigger_price, trigger_time_ist, stop_loss, target_price, quantity
+            FROM funnel_setups
+            WHERE session_date = ? AND symbol = ?
+            ORDER BY id ASC
+            LIMIT 1
+        """, (rs, rowNum) -> {
+            double tp = rs.getDouble("trigger_price");
+            Double triggerPrice = rs.wasNull() ? null : tp;
+            Timestamp ts = rs.getTimestamp("trigger_time_ist");
+            double slVal = rs.getDouble("stop_loss");
+            Double sl = rs.wasNull() ? null : slVal;
+            double tgtVal = rs.getDouble("target_price");
+            Double tgt = rs.wasNull() ? null : tgtVal;
+            int q = rs.getInt("quantity");
+            Integer qty = rs.wasNull() ? null : q;
+            return new PreservedTrigger(
+                    rs.getLong("id"),
+                    triggerPrice,
+                    ts != null ? ts.toLocalDateTime() : null,
+                    sl,
+                    tgt,
+                    qty
+            );
+        }, java.sql.Date.valueOf(sessionDate), symbol);
+        return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+    }
+
+    public record PreservedTrigger(
+            long id,
+            Double triggerPrice,
+            LocalDateTime triggerTimeIst,
+            Double stopLoss,
+            Double targetPrice,
+            Integer quantity
+    ) {}
 
     public List<Map<String, Object>> findRecent(int limit) {
         int safe = Math.max(1, Math.min(limit, 200));
