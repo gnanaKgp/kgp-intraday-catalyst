@@ -647,7 +647,7 @@ document.addEventListener('DOMContentLoaded', () => {
         btn.disabled = true;
         btn.textContent = 'Sending...';
         try {
-            const res = await fetch('/api/system/telegram/report?format=pdf', { method: 'POST' });
+            const res = await fetch('/api/system/telegram/report?format=csv', { method: 'POST' });
             const data = await res.json();
             showToast(data.message || 'EOD report sent to Telegram');
         } catch (err) {

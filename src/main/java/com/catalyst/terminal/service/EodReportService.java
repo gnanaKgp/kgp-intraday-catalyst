@@ -4,8 +4,12 @@ import com.catalyst.terminal.config.AppProperties;
 import com.catalyst.terminal.gateway.TelegramGateway;
 import com.catalyst.terminal.model.CatalystFilingRecord;
 import com.catalyst.terminal.model.Direction;
+import com.catalyst.terminal.model.funnel.Candle;
 import com.catalyst.terminal.model.funnel.FunnelSetupRecord;
+import com.catalyst.terminal.model.funnel.TradeSide;
 import com.catalyst.terminal.repository.CatalystFilingRepository;
+import com.catalyst.terminal.service.dhan.DhanMarketGateway;
+import com.catalyst.terminal.service.dhan.DhanWebSocketFeedService;
 import com.catalyst.terminal.service.funnel.DailyFunnelOrchestrator;
 import com.catalyst.terminal.service.funnel.NseCalendarUtil;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -17,6 +21,7 @@ import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -24,9 +29,11 @@ import org.springframework.stereotype.Service;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -50,15 +57,18 @@ public class EodReportService {
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm");
+    private static final DateTimeFormatter FUNNEL_TIME_FMT = DateTimeFormatter.ofPattern("MM-dd HH:mm");
 
     private final CatalystFilingRepository filingRepository;
     private final DailyFunnelOrchestrator funnelOrchestrator;
     private final TelegramGateway telegramGateway;
     private final PipelineMetricsService metricsService;
     private final AppProperties properties;
+    private final DhanWebSocketFeedService webSocketFeed;
+    private final DhanMarketGateway marketGateway;
 
-    @Value("${catalyst.alerts.eod-format:pdf}")
-    private String defaultEodFormat = "pdf";
+    @Value("${catalyst.alerts.eod-format:csv}")
+    private String defaultEodFormat = "csv";
 
     public EodReportService(
             CatalystFilingRepository filingRepository,
@@ -66,11 +76,25 @@ public class EodReportService {
             TelegramGateway telegramGateway,
             PipelineMetricsService metricsService,
             AppProperties properties) {
+        this(filingRepository, funnelOrchestrator, telegramGateway, metricsService, properties, null, null);
+    }
+
+    @Autowired
+    public EodReportService(
+            CatalystFilingRepository filingRepository,
+            DailyFunnelOrchestrator funnelOrchestrator,
+            TelegramGateway telegramGateway,
+            PipelineMetricsService metricsService,
+            AppProperties properties,
+            DhanWebSocketFeedService webSocketFeed,
+            DhanMarketGateway marketGateway) {
         this.filingRepository = filingRepository;
         this.funnelOrchestrator = funnelOrchestrator;
         this.telegramGateway = telegramGateway;
         this.metricsService = metricsService;
         this.properties = properties;
+        this.webSocketFeed = webSocketFeed;
+        this.marketGateway = marketGateway;
     }
 
     @Scheduled(cron = "0 20 15 * * MON-FRI", zone = "Asia/Kolkata")
@@ -182,9 +206,9 @@ public class EodReportService {
 
         sb.append("=== FUNNEL SCAN SETUPS (GUARDRAILED & NON-GUARDRAILED) ===\n");
         sb.append(
-                "Guardrail Tag,Status,Time (IST),Symbol,Company,Side,Composite Score,Catalyst Score,RVOL,LTP,Day Chg %,Entry,Stop Loss,Target,R:R,Qty,Guardrails Passed,Disqualification Reasons,Trigger\n");
+                "Guardrail Tag,Status,Entered (IST),Symbol,Company,Side,Composite Score,Catalyst Score,RVOL,LTP,Day Chg %,Entry,Stop Loss,Target,R:R,Qty,MFE %,MAE %,EOD Return %,Outcome,Guardrails Passed,Disqualification Reasons,Trigger\n");
         if (data.funnelSetups().isEmpty()) {
-            sb.append("NONE,NONE,,No funnel setups evaluated today,,,,,,,,,,,,,,,\n");
+            sb.append("NONE,NONE,,No funnel setups evaluated today,,,,,,,,,,,,,,,,,,,\n");
         } else {
             for (FunnelSetupRecord f : data.funnelSetups()) {
                 boolean passed = f.guardrails() != null && f.guardrails().passed();
@@ -192,7 +216,7 @@ public class EodReportService {
                 String status = data.topSymbols().contains(f.symbol())
                         ? "TOP_SETUP"
                         : (passed ? "PASS_BELOW_75" : "FILTERED");
-                String evalTime = f.evaluatedAt() != null ? f.evaluatedAt().format(TIME_FMT) : "";
+                String evalTime = f.evaluatedAt() != null ? f.evaluatedAt().format(FUNNEL_TIME_FMT) : "";
                 String reasons = (f.guardrails() != null && f.guardrails().disqualificationReasons() != null)
                         ? String.join("; ", f.guardrails().disqualificationReasons())
                         : "";
@@ -201,6 +225,7 @@ public class EodReportService {
                 double target = f.executionPlan() != null ? f.executionPlan().target() : 0.0;
                 double rr = f.executionPlan() != null ? f.executionPlan().rrRatio() : 0.0;
                 int qty = f.executionPlan() != null ? f.executionPlan().quantity() : 0;
+                FunnelOutcome outcome = computeOutcome(f, date);
 
                 sb.append(guardrailTag).append(',')
                         .append(status).append(',')
@@ -218,6 +243,10 @@ public class EodReportService {
                         .append(fmt2(target)).append(',')
                         .append(fmt2(rr)).append(',')
                         .append(qty).append(',')
+                        .append(outcome.available() ? fmt2(outcome.mfePct()) : "").append(',')
+                        .append(outcome.available() ? fmt2(outcome.maePct()) : "").append(',')
+                        .append(outcome.available() ? fmt2(outcome.eodPct()) : "").append(',')
+                        .append(outcome.available() ? outcome.tag() : "").append(',')
                         .append(passed).append(',')
                         .append(csvEsc(reasons)).append(',')
                         .append(csvEsc(f.technicalTrigger()))
@@ -265,15 +294,23 @@ public class EodReportService {
                     .count();
             long nonGuardrailedCount = data.funnelSetups().size() - guardrailedCount;
 
-            writer.writeLine("NSE Catalyst Terminal - Consolidated EOD Report (" + date.format(DATE_FMT) + ")", 14, true);
-            writer.writeLine(String.format("Generated: %s IST | Top: %d | Guardrailed (GRD): %d | Non-Guardrailed (NO-GRD): %d | Positive Tape: %d",
+            writer.writeLine("NSE Catalyst Terminal - Consolidated EOD Report (" + date.format(DATE_FMT) + ")", 14,
+                    true);
+            writer.writeLine(String.format(
+                    "Generated: %s IST | Top: %d | Guardrailed (GRD): %d | Non-Guardrailed (NO-GRD): %d | Positive Tape: %d",
                     LocalTime.now(IST).format(TIME_FMT),
-                    data.topSymbols().size(), guardrailedCount, nonGuardrailedCount, data.positiveTape().size()), 9, false);
+                    data.topSymbols().size(), guardrailedCount, nonGuardrailedCount, data.positiveTape().size()), 9,
+                    false);
             writer.blankLine();
 
-            writer.writeLine("1. FUNNEL SCAN SETUPS ([GRD] = Guardrails Passed | [NO-GRD] = Non-Guardrailed / Filtered)", 11, true);
-            writer.writeLine(String.format("%-8s %-4s %-5s %-11s %-5s %5s %4s %5s %8s %8s %8s %4s %5s  %s",
-                    "GRD_TAG", "RANK", "TIME", "SYMBOL", "SIDE", "COMP", "CAT", "RVOL", "ENTRY", "SL", "TARGET", "RR", "QTY", "REASON / TRIGGER"), 8, true);
+            writer.writeLine(
+                    "1. FUNNEL SCAN SETUPS ([GRD] = Guardrails Passed | [NO-GRD] = Non-Guardrailed / Filtered)", 11,
+                    true);
+            writer.writeLine(
+                    String.format("%-8s %-4s %-11s %-11s %-5s %5s %4s %5s %8s %8s %8s %4s %6s %6s %6s %-4s  %s",
+                            "GRD_TAG", "RANK", "ENTERED", "SYMBOL", "SIDE", "COMP", "CAT", "RVOL", "ENTRY", "SL",
+                            "TARGET", "RR", "MFE%", "MAE%", "EOD%", "OUT", "REASON / TRIGGER"),
+                    7.5f, true);
             if (data.funnelSetups().isEmpty()) {
                 writer.writeLine("No funnel setups evaluated today.", 9, false);
             } else {
@@ -281,21 +318,28 @@ public class EodReportService {
                     boolean passed = f.guardrails() != null && f.guardrails().passed();
                     String grdTag = passed ? "[GRD]" : "[NO-GRD]";
                     String rankTag = data.topSymbols().contains(f.symbol()) ? "TOP" : (passed ? "PASS" : "FILT");
-                    String evalTime = f.evaluatedAt() != null ? f.evaluatedAt().format(TIME_FMT) : "--:--";
+                    String evalTime = f.evaluatedAt() != null ? f.evaluatedAt().format(FUNNEL_TIME_FMT) : "-- --:--";
                     double entry = f.executionPlan() != null ? f.executionPlan().entry() : 0.0;
                     double sl = f.executionPlan() != null ? f.executionPlan().stopLoss() : 0.0;
                     double target = f.executionPlan() != null ? f.executionPlan().target() : 0.0;
                     double rr = f.executionPlan() != null ? f.executionPlan().rrRatio() : 0.0;
-                    int qty = f.executionPlan() != null ? f.executionPlan().quantity() : 0;
-                    String notes = (!passed && f.guardrails() != null && f.guardrails().disqualificationReasons() != null
+                    FunnelOutcome outcome = computeOutcome(f, date);
+                    String mfe = outcome.available() ? fmtSignedPct(outcome.mfePct()) : "-";
+                    String mae = outcome.available() ? fmtSignedPct(outcome.maePct()) : "-";
+                    String eod = outcome.available() ? fmtSignedPct(outcome.eodPct()) : "-";
+                    String outTag = outcome.available() ? outcome.tag() : "-";
+                    String notes = (!passed && f.guardrails() != null
+                            && f.guardrails().disqualificationReasons() != null
                             && !f.guardrails().disqualificationReasons().isEmpty())
-                            ? String.join("; ", f.guardrails().disqualificationReasons())
-                            : (f.technicalTrigger() != null ? f.technicalTrigger() : "PASS");
-                    String line = String.format("%-8s %-4s %-5s %-11s %-5s %5.1f %4d %5.1f %8.2f %8.2f %8.2f %4.1f %5d  %s",
-                            grdTag, rankTag, evalTime, safeClip(f.symbol(), 11), f.side() != null ? f.side().name() : "-",
+                                    ? String.join("; ", f.guardrails().disqualificationReasons())
+                                    : (f.technicalTrigger() != null ? f.technicalTrigger() : "PASS");
+                    String line = String.format(
+                            "%-8s %-4s %-11s %-11s %-5s %5.1f %4d %5.1f %8.2f %8.2f %8.2f %4.1f %6s %6s %6s %-4s  %s",
+                            grdTag, rankTag, evalTime, safeClip(f.symbol(), 11),
+                            f.side() != null ? f.side().name() : "-",
                             f.compositeScore(), f.catalystScore(), f.rvol(),
-                            entry, sl, target, rr, qty, safeClip(notes, 38));
-                    writer.writeLine(line, 8, false);
+                            entry, sl, target, rr, mfe, mae, eod, outTag, safeClip(notes, 32));
+                    writer.writeLine(line, 7.5f, false);
                 }
             }
 
@@ -326,11 +370,100 @@ public class EodReportService {
         }
     }
 
-    private static String normalizeFormat(String requestedFormat) {
-        if (requestedFormat != null && requestedFormat.trim().equalsIgnoreCase("csv")) {
-            return "csv";
+    private FunnelOutcome computeOutcome(FunnelSetupRecord f, LocalDate date) {
+        if (f == null || f.side() == null || f.side() == TradeSide.NONE
+                || f.securityId() == null || f.securityId().isBlank()) {
+            return FunnelOutcome.EMPTY;
         }
-        return "pdf";
+        double entry = (f.executionPlan() != null && f.executionPlan().entry() > 0)
+                ? f.executionPlan().entry()
+                : f.ltp();
+        if (entry <= 0) {
+            return FunnelOutcome.EMPTY;
+        }
+
+        List<Candle> sessionBars = new ArrayList<>();
+        if (webSocketFeed != null) {
+            for (Candle c : webSocketFeed.getToday5mCandles(f.securityId())) {
+                if (ZonedDateTime.ofInstant(Instant.ofEpochSecond(c.timestampEpoch()), IST).toLocalDate()
+                        .equals(date)) {
+                    sessionBars.add(c);
+                }
+            }
+        }
+        if (sessionBars.isEmpty() && marketGateway != null) {
+            for (Candle c : marketGateway.fetchIntradayCandles(
+                    f.securityId(), "NSE_EQ", "EQUITY", "5", date.minusDays(1), date)) {
+                if (ZonedDateTime.ofInstant(Instant.ofEpochSecond(c.timestampEpoch()), IST).toLocalDate()
+                        .equals(date)) {
+                    sessionBars.add(c);
+                }
+            }
+        }
+        if (sessionBars.isEmpty()) {
+            return FunnelOutcome.EMPTY;
+        }
+
+        long fromEpoch = (f.evaluatedAt() != null && f.evaluatedAt().toLocalDate().equals(date))
+                ? f.evaluatedAt().atZone(IST).toEpochSecond()
+                : date.atTime(9, 15).atZone(IST).toEpochSecond();
+        long cutoffEpoch = date.atTime(15, 15).atZone(IST).toEpochSecond();
+
+        List<Candle> forwardBars = sessionBars.stream()
+                .filter(c -> c.timestampEpoch() >= fromEpoch && c.timestampEpoch() <= cutoffEpoch)
+                .toList();
+        if (forwardBars.isEmpty()) {
+            forwardBars = sessionBars;
+        }
+
+        double maxHigh = Double.NEGATIVE_INFINITY;
+        double minLow = Double.POSITIVE_INFINITY;
+        double lastClose = forwardBars.get(forwardBars.size() - 1).close();
+        double sl = f.executionPlan() != null ? f.executionPlan().stopLoss() : 0.0;
+        double target = f.executionPlan() != null ? f.executionPlan().target() : 0.0;
+        String tag = "EOD";
+
+        for (Candle c : forwardBars) {
+            maxHigh = Math.max(maxHigh, c.high());
+            minLow = Math.min(minLow, c.low());
+            if ("EOD".equals(tag) && sl > 0 && target > 0) {
+                if (f.side() == TradeSide.LONG) {
+                    if (c.low() <= sl) {
+                        tag = "SL";
+                    } else if (c.high() >= target) {
+                        tag = "TGT";
+                    }
+                } else if (f.side() == TradeSide.SHORT) {
+                    if (c.high() >= sl) {
+                        tag = "SL";
+                    } else if (c.low() <= target) {
+                        tag = "TGT";
+                    }
+                }
+            }
+        }
+
+        double mfePct = f.side() == TradeSide.LONG
+                ? ((maxHigh - entry) / entry) * 100.0
+                : ((entry - minLow) / entry) * 100.0;
+        double maePct = f.side() == TradeSide.LONG
+                ? ((minLow - entry) / entry) * 100.0
+                : ((entry - maxHigh) / entry) * 100.0;
+        double eodPct = f.side() == TradeSide.LONG
+                ? ((lastClose - entry) / entry) * 100.0
+                : ((entry - lastClose) / entry) * 100.0;
+        return new FunnelOutcome(true, mfePct, maePct, eodPct, tag);
+    }
+
+    private static String fmtSignedPct(double v) {
+        return String.format(Locale.ROOT, "%+.1f%%", v);
+    }
+
+    private static String normalizeFormat(String requestedFormat) {
+        if (requestedFormat != null && requestedFormat.trim().equalsIgnoreCase("pdf")) {
+            return "pdf";
+        }
+        return "csv";
     }
 
     private static String fmt2(Double v) {
@@ -358,6 +491,15 @@ public class EodReportService {
         String cleaned = s.replace("\u20B9", "Rs ").replaceAll("[\\r\\n]+", " ").replaceAll("[^\\x20-\\x7E]", " ")
                 .trim();
         return cleaned.length() > max ? cleaned.substring(0, max - 1) + "~" : cleaned;
+    }
+
+    private record FunnelOutcome(
+            boolean available,
+            double mfePct,
+            double maePct,
+            double eodPct,
+            String tag) {
+        static final FunnelOutcome EMPTY = new FunnelOutcome(false, 0.0, 0.0, 0.0, "");
     }
 
     record EodSnapshot(

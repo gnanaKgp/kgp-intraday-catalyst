@@ -145,6 +145,7 @@ public class DailyFunnelOrchestrator {
         String sym = record.symbol().trim().toUpperCase(Locale.ROOT);
         TradeSide side = record.direction() == Direction.BULLISH ? TradeSide.LONG
                 : (record.direction() == Direction.BEARISH ? TradeSide.SHORT : TradeSide.NONE);
+        LocalDateTime candidateTime = record.evaluatedAt() != null ? record.evaluatedAt() : LocalDateTime.now(IST);
         candidates.compute(sym, (k, existing) -> {
             if (existing == null || record.catalystScore() >= existing.catalystScore()) {
                 return new FunnelCandidate(
@@ -154,7 +155,8 @@ public class DailyFunnelOrchestrator {
                         side,
                         record.sourceMode(),
                         record.headlineSummary() != null ? record.headlineSummary() : record.rawHeadline(),
-                        0.0
+                        0.0,
+                        existing != null && existing.enteredAt() != null ? existing.enteredAt() : candidateTime
                 );
             }
             return existing;
@@ -190,7 +192,7 @@ public class DailyFunnelOrchestrator {
                 TradeSide side = p.gapPct() > 0 ? TradeSide.LONG : TradeSide.SHORT;
                 String reason = String.format("Pre-open gap %.2f%% (vol %,d)", p.gapPct(), p.preOpenVolume());
                 candidates.putIfAbsent(p.symbol(), new FunnelCandidate(
-                        p.symbol(), p.symbol(), 50, side, "PRE_OPEN", reason, p.gapPct()
+                        p.symbol(), p.symbol(), 50, side, "PRE_OPEN", reason, p.gapPct(), LocalDateTime.now(IST)
                 ));
                 flagged++;
             }
@@ -429,7 +431,7 @@ public class DailyFunnelOrchestrator {
                     breakdown,
                     guardEval.status(),
                     guardEval.executionPlan(),
-                    LocalDateTime.now(IST)
+                    cand.enteredAt() != null ? cand.enteredAt() : LocalDateTime.now(IST)
             ));
         }
 
@@ -485,7 +487,7 @@ public class DailyFunnelOrchestrator {
         for (var w : watchlistRepository.findAll()) {
             String sym = w.symbol().toUpperCase(Locale.ROOT);
             candidates.putIfAbsent(sym, new FunnelCandidate(
-                    sym, sym, 40, TradeSide.NONE, "WATCHLIST", "Pinned Watchlist symbol", 0.0
+                    sym, sym, 40, TradeSide.NONE, "WATCHLIST", "Pinned Watchlist symbol", 0.0, LocalDateTime.now(IST)
             ));
         }
     }
@@ -597,6 +599,7 @@ public class DailyFunnelOrchestrator {
             TradeSide side,
             String source,
             String whyMoving,
-            double preOpenGapPct
+            double preOpenGapPct,
+            LocalDateTime enteredAt
     ) {}
 }

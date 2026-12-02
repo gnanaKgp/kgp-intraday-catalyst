@@ -171,14 +171,14 @@ public class SystemController {
 
     @PostMapping("/telegram/report")
     public ResponseEntity<EodReportService.ReportResult> sendEodReportToTelegram(
-            @RequestParam(defaultValue = "pdf") String format
+            @RequestParam(defaultValue = "csv") String format
     ) {
         return ResponseEntity.ok(eodReportService.sendEodReportToTelegram(format));
     }
 
     @GetMapping("/report/download")
     public ResponseEntity<byte[]> downloadEodReport(
-            @RequestParam(defaultValue = "pdf") String format
+            @RequestParam(defaultValue = "csv") String format
     ) {
         LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
         boolean isCsv = "csv".equalsIgnoreCase(format);

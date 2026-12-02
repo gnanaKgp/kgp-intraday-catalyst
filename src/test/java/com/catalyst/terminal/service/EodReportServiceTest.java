@@ -5,6 +5,8 @@ import com.catalyst.terminal.gateway.TelegramGateway;
 import com.catalyst.terminal.model.*;
 import com.catalyst.terminal.model.funnel.*;
 import com.catalyst.terminal.repository.CatalystFilingRepository;
+import com.catalyst.terminal.service.dhan.DhanMarketGateway;
+import com.catalyst.terminal.service.dhan.DhanWebSocketFeedService;
 import com.catalyst.terminal.service.funnel.DailyFunnelOrchestrator;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -21,6 +23,8 @@ import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
 
@@ -53,9 +57,23 @@ class EodReportServiceTest {
         props.getAlerts().setTelegramChatId("12345");
 
         PipelineMetricsService metrics = new PipelineMetricsService(filingRepository, props);
-        reportService = new EodReportService(filingRepository, orchestrator, telegramGateway, metrics, props);
+        DhanWebSocketFeedService wsFeed = Mockito.mock(DhanWebSocketFeedService.class);
+        DhanMarketGateway marketGw = Mockito.mock(DhanMarketGateway.class);
 
-        LocalDateTime now = LocalDateTime.now();
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        long barTs1 = today.atTime(10, 0).atZone(ZoneId.of("Asia/Kolkata")).toEpochSecond();
+        long barTs2 = today.atTime(15, 10).atZone(ZoneId.of("Asia/Kolkata")).toEpochSecond();
+        when(wsFeed.getToday5mCandles("9552")).thenReturn(List.of(
+                new Candle(barTs1, 420.0, 437.0, 418.0, 436.0, 10000L),
+                new Candle(barTs2, 436.0, 438.0, 430.0, 432.6, 8000L)
+        ));
+        when(wsFeed.getToday5mCandles("766044")).thenReturn(List.of());
+        when(marketGw.fetchIntradayCandles(eq("766044"), anyString(), anyString(), anyString(), any(), any()))
+                .thenReturn(List.of());
+
+        reportService = new EodReportService(filingRepository, orchestrator, telegramGateway, metrics, props, wsFeed, marketGw);
+
+        LocalDateTime now = today.atTime(9, 45);
         filingRepository.save(new CatalystFilingRecord(
                 null, "uid-bull-1", "RVNL", "Rail Vikas Nigam", "Won ₹850 Cr order", "https://example.com/1.pdf",
                 Direction.BULLISH, 92, SignalTier.TIER_1, FilingCategory.ORDER_WIN,
@@ -99,11 +117,12 @@ class EodReportServiceTest {
         byte[] csvBytes = reportService.generateReportBytes(LocalDate.now(), "csv");
         String csv = new String(csvBytes, StandardCharsets.UTF_8);
 
+        String expectedDatePrefix = LocalDate.now(ZoneId.of("Asia/Kolkata"))
+                .format(DateTimeFormatter.ofPattern("MM-dd"));
         assertTrue(csv.contains("=== FUNNEL SCAN SETUPS (GUARDRAILED & NON-GUARDRAILED) ==="));
-        assertTrue(csv.contains("GUARDRAILED,TOP_SETUP,"));
-        assertTrue(csv.contains(",RVNL,"));
-        assertTrue(csv.contains("NON_GUARDRAILED,FILTERED,"));
-        assertTrue(csv.contains(",LCCPROJECT,"));
+        assertTrue(csv.contains("GUARDRAILED,TOP_SETUP," + expectedDatePrefix + " 09:45,RVNL,"));
+        assertTrue(csv.contains(",TGT,"));
+        assertTrue(csv.contains("NON_GUARDRAILED,FILTERED," + expectedDatePrefix + " 09:45,LCCPROJECT,"));
         assertTrue(csv.contains("=== POSITIVE CATALYST TAPE (BULLISH) ==="));
         assertTrue(csv.contains("Won ₹850 Cr railway EPC order"));
         assertFalse(csv.contains("Cut FY guidance"), "BEARISH filings should not appear in Positive Tape");
@@ -134,6 +153,8 @@ class EodReportServiceTest {
             assertTrue(text.contains("[GRD]"));
             assertTrue(text.contains("[NO-GRD]"));
             assertTrue(text.contains("RVNL"));
+            assertTrue(text.contains("TGT"));
+            assertTrue(text.contains("+3.0%"));
             assertTrue(text.contains("LCCPROJECT"));
             assertTrue(text.contains("POSITIVE CATALYST TAPE"));
         }
