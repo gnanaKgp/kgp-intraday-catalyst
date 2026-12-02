@@ -520,8 +520,87 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
+    function csvCell(v) {
+        if (v == null) return '';
+        const s = String(v);
+        if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
+            return '"' + s.replace(/"/g, '""') + '"';
+        }
+        return s;
+    }
+
+    document.getElementById('btnDownloadBacktestCsv')?.addEventListener('click', () => {
+        const s = lastBacktestSummary;
+        if (!s) {
+            showToast('Run a backtest first');
+            return;
+        }
+        const lines = [];
+        lines.push('# NSE Catalyst Terminal - Backtest Report');
+        lines.push('From Date,To Date,Trading Days,Symbols Evaluated,Passed Signals,Filtered Signals,Wins,Losses,Win Rate %,Net P&L (INR),Return %,Profit Factor,Avg R-Multiple,Max Drawdown (INR),Guardrails Saved %');
+        lines.push([
+            el.btFromDate.value || '',
+            el.btToDate.value || '',
+            s.tradingDaysScanned,
+            s.symbolsEvaluated,
+            s.totalPassedSignals,
+            s.totalFilteredSignals,
+            s.wins,
+            s.losses,
+            s.winRatePct,
+            Number(s.netPnlInr).toFixed(2),
+            s.returnOnCapitalPct,
+            s.profitFactor,
+            s.avgRMultiple,
+            Number(s.maxDrawdownInr).toFixed(2),
+            s.filteredWouldHaveLostPct
+        ].map(csvCell).join(','));
+        lines.push('');
+        lines.push('Status,Date,Symbol,Side,Signal Time (IST),Composite Score,Catalyst Source,Entry,Stop Loss,Target,Exit,Exit Time (IST),Outcome,P&L (INR),R-Multiple,MFE %,MAE %,Notes / Guardrails');
+
+        const appendRows = (arr, statusLabel) => {
+            for (const t of (arr || [])) {
+                const notes = (t.guardrailReasons || []).length ? t.guardrailReasons.join('; ') : (t.catalystSource || '');
+                lines.push([
+                    statusLabel,
+                    t.sessionDate,
+                    t.symbol,
+                    t.side,
+                    t.signalTimeIst,
+                    Number(t.compositeScore).toFixed(1),
+                    t.catalystSource,
+                    Number(t.entryPrice).toFixed(2),
+                    Number(t.stopLoss).toFixed(2),
+                    Number(t.targetPrice).toFixed(2),
+                    Number(t.exitPrice).toFixed(2),
+                    t.exitTimeIst,
+                    t.outcome,
+                    Number(t.pnlInr).toFixed(2),
+                    t.rMultipleRealized,
+                    t.mfePct,
+                    t.maePct,
+                    notes
+                ].map(csvCell).join(','));
+            }
+        };
+        appendRows(s.passedTrades, 'PASSED');
+        appendRows(s.filteredSetups, 'FILTERED');
+
+        const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `nse-backtest-${el.btFromDate.value || 'from'}-to-${el.btToDate.value || 'to'}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+    });
+
     function renderBacktest(s) {
         if (!s) return;
+        const dlBtn = document.getElementById('btnDownloadBacktestCsv');
+        if (dlBtn) dlBtn.disabled = false;
         el.btMeta.textContent = `${s.tradingDaysScanned} trading day(s) • ${s.symbolsEvaluated} symbol(s) • ${s.totalPassedSignals} passed / ${s.totalFilteredSignals} filtered`;
         const pnlCls = s.netPnlInr >= 0 ? 'bt-win' : 'bt-loss';
         el.btSummaryGrid.innerHTML = `
