@@ -7,19 +7,29 @@ import com.catalyst.terminal.gateway.InstrumentMasterGateway;
 import com.catalyst.terminal.model.*;
 import com.catalyst.terminal.repository.CatalystFilingRepository;
 import com.catalyst.terminal.repository.WatchlistRepository;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.font.PDType1Font;
+import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
 
 import javax.sql.DataSource;
+import java.io.ByteArrayOutputStream;
 import java.time.Instant;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class CatalystEvaluatorServiceTest {
@@ -28,6 +38,7 @@ class CatalystEvaluatorServiceTest {
     private WatchlistRepository watchlistRepository;
     private LlmGateway llmGateway;
     private MarketDataGateway marketDataGateway;
+    private NseFeedGateway feedGw;
     private CatalystEvaluatorService evaluatorService;
 
     @BeforeEach
@@ -49,8 +60,9 @@ class CatalystEvaluatorServiceTest {
         marketDataGateway = Mockito.mock(MarketDataGateway.class);
         var marketEnrichment = new MarketEnrichmentService(marketDataGateway);
 
-        NseFeedGateway feedGw = Mockito.mock(NseFeedGateway.class);
+        feedGw = Mockito.mock(NseFeedGateway.class);
         var pdfExtractor = new PdfExtractorService(feedGw, props);
+        var firewall = new CatalystFirewall();
 
         llmGateway = Mockito.mock(LlmGateway.class);
         var metrics = new PipelineMetricsService(filingRepository, props);
@@ -58,7 +70,7 @@ class CatalystEvaluatorServiceTest {
         var tg = Mockito.mock(TelegramAlertService.class);
 
         evaluatorService = new CatalystEvaluatorService(
-                mapper, marketEnrichment, pdfExtractor, llmGateway,
+                mapper, marketEnrichment, pdfExtractor, firewall, llmGateway,
                 filingRepository, watchlistRepository, metrics, sse, tg
         );
     }
@@ -108,6 +120,108 @@ class CatalystEvaluatorServiceTest {
 
         assertEquals(100, saved.catalystScore());
         assertFalse(saved.isActionableIntraday());
+    }
+
+    @Test
+    void extractsAndAppendsPdfForHighValueFiling() throws Exception {
+        String pdfUrl = "https://nsearchives.nseindia.com/corporate/RVNL_27112026_ORDER.pdf";
+        byte[] pdfBytes = createSamplePdfBytes("RVNL bagged railway EPC order worth Rs 850 Crore with 24-month execution.");
+
+        when(marketDataGateway.fetchSnapshot("RVNL")).thenReturn(
+                new MarketSnapshot("RVNL", 420.0, 1.8, 85000.0, "DHAN", Instant.now())
+        );
+        when(feedGw.downloadAttachmentBytes(pdfUrl)).thenReturn(pdfBytes);
+        when(llmGateway.evaluateFiling(eq("RVNL"), anyString(), anyString(), any())).thenReturn(
+                new GeminiCatalystResult(
+                        "RVNL", Direction.BULLISH, 88, FilingCategory.ORDER_WIN,
+                        850.0, 1.0, true,
+                        "Won Rs 850 Cr railway EPC order",
+                        "Firm EPC order with 24-month execution timeline.",
+                        "Execution delay risk"
+                )
+        );
+
+        CatalystFilingRecord saved = evaluatorService.processLiveFiling(
+                "uid-pdf-1", "RVNL", "Rail Vikas Nigam Limited", "Receipt of Letter of Award for EPC order", pdfUrl
+        );
+
+        assertNotNull(saved);
+        assertEquals(SignalTier.TIER_2, saved.tier());
+        verify(feedGw, times(1)).downloadAttachmentBytes(pdfUrl);
+
+        ArgumentCaptor<String> payloadCaptor = ArgumentCaptor.forClass(String.class);
+        verify(llmGateway).evaluateFiling(eq("RVNL"), anyString(), payloadCaptor.capture(), any());
+        String sentText = payloadCaptor.getValue();
+        assertTrue(sentText.contains("Receipt of Letter of Award for EPC order"));
+        assertTrue(sentText.contains("850 Crore"));
+    }
+
+    @Test
+    void skipsPdfFetchForNonHighValueFiling() {
+        String pdfUrl = "https://nsearchives.nseindia.com/corporate/INFY_27112026_CFO.pdf";
+        when(marketDataGateway.fetchSnapshot("INFY")).thenReturn(MarketSnapshot.empty("INFY"));
+        when(llmGateway.evaluateFiling(eq("INFY"), anyString(), anyString(), any())).thenReturn(
+                new GeminiCatalystResult(
+                        "INFY", Direction.NEUTRAL, 45, FilingCategory.CORPORATE_ACTION,
+                        null, null, false,
+                        "Press release on leadership update",
+                        "Routine press release without financial terms.",
+                        "None"
+                )
+        );
+
+        CatalystFilingRecord saved = evaluatorService.processLiveFiling(
+                "uid-pdf-2", "INFY", "Infosys Limited", "Press release regarding investor update", pdfUrl
+        );
+
+        assertNotNull(saved);
+        verify(feedGw, never()).downloadAttachmentBytes(anyString());
+    }
+
+    @Test
+    void fallsBackToHeadlineWhenPdfDownloadTimesOut() {
+        String pdfUrl = "https://nsearchives.nseindia.com/corporate/BEL_27112026_APPROVAL.pdf";
+        String headline = "Company receives USFDA approval for new oncology formulation";
+
+        when(marketDataGateway.fetchSnapshot("BEL")).thenReturn(MarketSnapshot.empty("BEL"));
+        when(feedGw.downloadAttachmentBytes(pdfUrl)).thenThrow(new RuntimeException("Read timed out"));
+        when(llmGateway.evaluateFiling(eq("BEL"), anyString(), anyString(), any())).thenReturn(
+                new GeminiCatalystResult(
+                        "BEL", Direction.BULLISH, 85, FilingCategory.REGULATORY,
+                        null, null, true,
+                        "USFDA approval received",
+                        "Positive regulatory milestone.",
+                        "Commercial ramp-up risk"
+                )
+        );
+
+        CatalystFilingRecord saved = evaluatorService.processLiveFiling(
+                "uid-pdf-3", "BEL", "Bharat Electronics Limited", headline, pdfUrl
+        );
+
+        assertNotNull(saved);
+        assertEquals(85, saved.catalystScore());
+        verify(feedGw, times(1)).downloadAttachmentBytes(pdfUrl);
+
+        ArgumentCaptor<String> payloadCaptor = ArgumentCaptor.forClass(String.class);
+        verify(llmGateway).evaluateFiling(eq("BEL"), anyString(), payloadCaptor.capture(), any());
+        assertEquals(headline, payloadCaptor.getValue());
+    }
+
+    private static byte[] createSamplePdfBytes(String text) throws Exception {
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(50, 700);
+                cs.showText(text);
+                cs.endText();
+            }
+            doc.save(out);
+            return out.toByteArray();
+        }
     }
 }
 

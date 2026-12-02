@@ -6,6 +6,9 @@ import com.catalyst.terminal.service.PipelineMetricsService;
 import com.catalyst.terminal.service.SseBroadcastService;
 import com.catalyst.terminal.service.TelegramAlertService;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.Resource;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -129,6 +132,18 @@ public class SystemController {
             Collections.reverse(result);
         } catch (IOException ignored) {}
         return result;
+    }
+
+    @GetMapping(value = "/logs/raw", produces = MediaType.TEXT_PLAIN_VALUE)
+    public ResponseEntity<Resource> getRawLogs() {
+        String file = (logFilePath == null || logFilePath.isBlank()) ? "logs/catalyst-terminal.log" : logFilePath.trim();
+        Path path = Path.of(file);
+        if (!Files.exists(path)) {
+            return ResponseEntity.notFound().build();
+        }
+        return ResponseEntity.ok()
+                .contentType(new MediaType("text", "plain", StandardCharsets.UTF_8))
+                .body(new FileSystemResource(path));
     }
 
     @PostMapping("/telegram/test")

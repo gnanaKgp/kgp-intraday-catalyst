@@ -19,10 +19,13 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 public class CatalystEvaluatorService {
 
     private static final Logger log = LoggerFactory.getLogger(CatalystEvaluatorService.class);
+    private static final int LIVE_PDF_MAX_PAGES = 3;
+    private static final int LIVE_PDF_MAX_CHARS = 6000;
 
     private final InstrumentMappingService instrumentMapper;
     private final MarketEnrichmentService marketEnrichment;
     private final PdfExtractorService pdfExtractor;
+    private final CatalystFirewall firewall;
     private final LlmGateway llmGateway;
     private final CatalystFilingRepository filingRepository;
     private final WatchlistRepository watchlistRepository;
@@ -41,6 +44,7 @@ public class CatalystEvaluatorService {
             InstrumentMappingService instrumentMapper,
             MarketEnrichmentService marketEnrichment,
             PdfExtractorService pdfExtractor,
+            CatalystFirewall firewall,
             LlmGateway llmGateway,
             CatalystFilingRepository filingRepository,
             WatchlistRepository watchlistRepository,
@@ -51,6 +55,7 @@ public class CatalystEvaluatorService {
         this.instrumentMapper = instrumentMapper;
         this.marketEnrichment = marketEnrichment;
         this.pdfExtractor = pdfExtractor;
+        this.firewall = firewall;
         this.llmGateway = llmGateway;
         this.filingRepository = filingRepository;
         this.watchlistRepository = watchlistRepository;
@@ -69,11 +74,19 @@ public class CatalystEvaluatorService {
         if (filingRepository.existsByFilingUid(filingUid)) {
             return null;
         }
-        String text = pdfExtractor.extractFromUrl(attachmentUrl);
-        if (text.isBlank()) {
-            text = headline != null ? headline : "";
+        String baseHeadline = headline != null ? headline : "";
+        String filingPayload = baseHeadline;
+
+        if (PdfExtractorService.isValidPdfUrl(attachmentUrl)
+                && firewall.isHighValueForPdf(companyName, baseHeadline)) {
+            String pdfText = pdfExtractor.extractFromUrl(attachmentUrl, LIVE_PDF_MAX_PAGES, LIVE_PDF_MAX_CHARS);
+            if (!pdfText.isBlank()) {
+                filingPayload = baseHeadline.isBlank()
+                        ? pdfText
+                        : baseHeadline + "\n\n--- EXTRACTED PDF DISCLOSURE ---\n" + pdfText;
+            }
         }
-        return evaluateAndPersist(filingUid, rawSymbol, companyName, headline, text, attachmentUrl, null, "LIVE_FEED", 0);
+        return evaluateAndPersist(filingUid, rawSymbol, companyName, headline, filingPayload, attachmentUrl, null, "LIVE_FEED", 0);
     }
 
     public CatalystFilingRecord processManualAnalysis(AnalyzeFilingRequest req, byte[] uploadedPdfBytes) {

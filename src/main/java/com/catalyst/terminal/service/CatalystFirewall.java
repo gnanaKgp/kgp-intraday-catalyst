@@ -3,6 +3,7 @@ package com.catalyst.terminal.service;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * 0ms pre-filter aligned with all 6 institutional catalyst categories:
@@ -10,6 +11,13 @@ import java.util.List;
  */
 @Service
 public class CatalystFirewall {
+
+    private static final List<String> HIGH_VALUE_PDF_KEYWORDS = List.of(
+            "order", "award", "contract", "letter of intent", "joint venture",
+            "results", "financial results", "acquisition", "merger",
+            "usfda", "approval", "capex", "expansion"
+    );
+    private static final Pattern HIGH_VALUE_ACRONYM_PATTERN = Pattern.compile("\\b(jv|loi)\\b");
 
     private static final List<String> HARD_NOISE_PHRASES = List.of(
             "trading window",
@@ -82,6 +90,23 @@ public class CatalystFirewall {
         }
 
         return FirewallDecision.drop("No institutional catalyst keyword matched");
+    }
+
+    /**
+     * Lightweight trigger identifying filings whose attached PDF typically holds
+     * critical financial terms (order value, JV terms, results tables, USFDA details).
+     */
+    public boolean isHighValueForPdf(String title, String description) {
+        if (!evaluate(title, description).pass()) {
+            return false;
+        }
+        String combined = ((title != null ? title : "") + " " + (description != null ? description : "")).toLowerCase();
+        for (String kw : HIGH_VALUE_PDF_KEYWORDS) {
+            if (combined.contains(kw)) {
+                return true;
+            }
+        }
+        return HIGH_VALUE_ACRONYM_PATTERN.matcher(combined).find();
     }
 
     public record FirewallDecision(boolean pass, String reason) {

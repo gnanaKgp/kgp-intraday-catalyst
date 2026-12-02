@@ -462,7 +462,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    document.getElementById('btnOpenLogs').addEventListener('click', openLogsModal);
+    document.getElementById('btnOpenLogs')?.addEventListener('click', openLogsModal);
     document.getElementById('btnCloseLogs').addEventListener('click', closeLogsModal);
     document.getElementById('btnRefreshLogs').addEventListener('click', fetchLiveLogs);
     el.logLevelFilter.addEventListener('change', fetchLiveLogs);
