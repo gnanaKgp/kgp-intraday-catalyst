@@ -213,7 +213,11 @@ public class EodReportService {
         } else {
             for (FunnelSetupRecord f : data.funnelSetups()) {
                 boolean passed = f.guardrails() != null && f.guardrails().passed();
-                String guardrailTag = passed ? "GUARDRAILED" : "NON_GUARDRAILED";
+                String liqTier = f.guardrails() != null && f.guardrails().liquidityTier() != null
+                        ? f.guardrails().liquidityTier() : (passed ? "NIFTY_500" : "BLOCKED");
+                String guardrailTag = passed
+                        ? ("CATALYST_BYPASS".equals(liqTier) ? "GUARDRAILED_BYPASS" : "GUARDRAILED")
+                        : "NON_GUARDRAILED";
                 String status = data.topSymbols().contains(f.symbol())
                         ? "TOP_SETUP"
                         : (passed ? "PASS_BELOW_75" : "FILTERED");
@@ -320,7 +324,11 @@ public class EodReportService {
             } else {
                 for (FunnelSetupRecord f : data.funnelSetups()) {
                     boolean passed = f.guardrails() != null && f.guardrails().passed();
-                    String grdTag = passed ? "[GRD]" : "[NO-GRD]";
+                    String liqTier = f.guardrails() != null && f.guardrails().liquidityTier() != null
+                            ? f.guardrails().liquidityTier() : (passed ? "NIFTY_500" : "BLOCKED");
+                    String grdTag = passed
+                            ? ("CATALYST_BYPASS".equals(liqTier) ? "[BYP]" : "[GRD]")
+                            : "[NO-GRD]";
                     String rankTag = data.topSymbols().contains(f.symbol()) ? "TOP" : (passed ? "PASS" : "FILT");
                     String filingTime = f.evaluatedAt() != null ? f.evaluatedAt().format(FUNNEL_TIME_FMT) : "-- --:--";
                     String trigTime = f.triggerTimeIst() != null ? f.triggerTimeIst().format(FUNNEL_TIME_FMT) : "-- --:--";

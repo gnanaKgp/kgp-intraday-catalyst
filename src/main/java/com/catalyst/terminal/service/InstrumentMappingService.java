@@ -1,11 +1,14 @@
 package com.catalyst.terminal.service;
 
 import com.catalyst.terminal.gateway.InstrumentMasterGateway;
+import com.catalyst.terminal.service.dhan.DhanInstrumentService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -17,6 +20,7 @@ public class InstrumentMappingService {
     private static final Logger log = LoggerFactory.getLogger(InstrumentMappingService.class);
 
     private final InstrumentMasterGateway gateway;
+    private DhanInstrumentService dhanInstrumentService;
     private final Map<String, String> symbolMap = new ConcurrentHashMap<>();
     private final Map<String, String> companyToSymbolMap = new ConcurrentHashMap<>();
     private final AtomicBoolean initialized = new AtomicBoolean(false);
@@ -24,6 +28,11 @@ public class InstrumentMappingService {
     public InstrumentMappingService(InstrumentMasterGateway gateway) {
         this.gateway = gateway;
         seedFallbackSymbols();
+    }
+
+    @Autowired(required = false)
+    public void setDhanInstrumentService(DhanInstrumentService dhanInstrumentService) {
+        this.dhanInstrumentService = dhanInstrumentService;
     }
 
     private void seedFallbackSymbols() {
@@ -76,38 +85,64 @@ public class InstrumentMappingService {
     public boolean isKnownRegularSymbol(String symbol) {
         if (symbol == null || symbol.isBlank()) return false;
         ensureLoadedLazily();
-        return symbolMap.containsKey(symbol.trim().toUpperCase());
+        String clean = symbol.trim().toUpperCase(Locale.ROOT);
+        if (symbolMap.containsKey(clean)) {
+            return true;
+        }
+        return dhanInstrumentService != null && dhanInstrumentService.getSecurityId(clean).isPresent();
     }
 
     public String resolveSymbol(String explicitSymbol, String companyName) {
         ensureLoadedLazily();
         if (explicitSymbol != null && !explicitSymbol.isBlank()) {
-            String clean = explicitSymbol.trim().toUpperCase();
-            if (symbolMap.containsKey(clean)) {
+            String clean = explicitSymbol.trim().toUpperCase(Locale.ROOT);
+            if (isKnownExactSymbol(clean)) {
                 return clean;
             }
         }
         if (companyName != null && !companyName.isBlank()) {
-            String upper = companyName.trim().toUpperCase();
+            if (dhanInstrumentService != null) {
+                String dhanResolved = dhanInstrumentService.resolveSymbolFromCompanyName(companyName);
+                if (dhanResolved != null && !dhanResolved.isBlank()) {
+                    return dhanResolved.trim().toUpperCase(Locale.ROOT);
+                }
+            }
+            String upper = companyName.trim().toUpperCase(Locale.ROOT);
             if (companyToSymbolMap.containsKey(upper)) {
                 return companyToSymbolMap.get(upper);
             }
-            String stripped = upper
-                    .replaceAll("\\b(LIMITED|LTD|INDIA|ENTERPRISES|INDUSTRIES|CORP|CORPORATION|PRIVATE|PVT)\\b", "")
-                    .replaceAll("\\s+", " ")
-                    .trim();
+            String stripped = normalizeCompanyName(upper);
             if (companyToSymbolMap.containsKey(stripped)) {
                 return companyToSymbolMap.get(stripped);
             }
             String firstToken = upper.split("\\s+")[0].replaceAll("[^A-Z0-9&-]", "");
-            if (symbolMap.containsKey(firstToken)) {
+            if (isKnownExactSymbol(firstToken)) {
                 return firstToken;
+            }
+            if (explicitSymbol != null && !explicitSymbol.isBlank()) {
+                return explicitSymbol.trim().toUpperCase(Locale.ROOT);
             }
             if (!firstToken.isBlank()) {
                 return firstToken;
             }
         }
-        return explicitSymbol != null && !explicitSymbol.isBlank() ? explicitSymbol.trim().toUpperCase() : "UNKNOWN";
+        return explicitSymbol != null && !explicitSymbol.isBlank()
+                ? explicitSymbol.trim().toUpperCase(Locale.ROOT)
+                : "UNKNOWN";
+    }
+
+    private boolean isKnownExactSymbol(String cleanSymbol) {
+        if (symbolMap.containsKey(cleanSymbol)) {
+            return true;
+        }
+        return dhanInstrumentService != null && dhanInstrumentService.getSecurityId(cleanSymbol).isPresent();
+    }
+
+    private static String normalizeCompanyName(String upper) {
+        return upper.replaceAll("[^A-Z0-9\\s]", " ")
+                .replaceAll("\\b(LIMITED|LTD|INDIA|ENTERPRISES|INDUSTRIES|CORP|CORPORATION|PRIVATE|PVT|THE)\\b", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
     }
 }
 

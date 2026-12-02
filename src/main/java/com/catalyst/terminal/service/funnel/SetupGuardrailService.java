@@ -46,19 +46,62 @@ public class SetupGuardrailService {
             TradeSide side,
             LocalTime timeIst
     ) {
+        return evaluate(
+                inLiquidUniverse, avgTurnover20dCr, ltp, prevClose, atr14, vwap,
+                swingLow, swingHigh, pdh, pdl, dayHigh, dayLow, spreadPct, side, timeIst,
+                0, 0.0, 0.0, null
+        );
+    }
+
+    public GuardrailEvaluation evaluate(
+            boolean inLiquidUniverse,
+            double avgTurnover20dCr,
+            double ltp,
+            double prevClose,
+            double atr14,
+            double vwap,
+            double swingLow,
+            double swingHigh,
+            double pdh,
+            double pdl,
+            double dayHigh,
+            double dayLow,
+            double spreadPct,
+            TradeSide side,
+            LocalTime timeIst,
+            int catalystScore,
+            double liveIntradayTurnoverCr,
+            double rvol,
+            Double circuitHeadroomPct
+    ) {
         List<String> reasons = new ArrayList<>();
 
-        // 1. Liquidity Floor
-        boolean liquidityPassed = inLiquidUniverse
+        // 1. Two-Tier Liquidity Floor (Tier A: Nifty 500; Tier B: High-Conviction Small-Cap Catalyst Bypass)
+        boolean priceOk = ltp >= properties.getMinPrice();
+        boolean tierA = inLiquidUniverse
                 && avgTurnover20dCr >= properties.getMinTurnoverCr()
-                && ltp >= properties.getMinPrice();
-        if (!inLiquidUniverse) {
-            reasons.add("Outside Nifty 500 liquid universe");
-        } else if (avgTurnover20dCr < properties.getMinTurnoverCr()) {
-            reasons.add(String.format("Avg turnover ₹%.1f Cr < ₹%.0f Cr floor", avgTurnover20dCr, properties.getMinTurnoverCr()));
-        }
-        if (ltp < properties.getMinPrice()) {
+                && priceOk;
+        boolean circuitOk = circuitHeadroomPct == null || circuitHeadroomPct >= 5.0;
+        boolean tierB = !inLiquidUniverse
+                && catalystScore >= 85
+                && priceOk
+                && liveIntradayTurnoverCr >= 15.0
+                && rvol >= 2.5
+                && circuitOk;
+        boolean liquidityPassed = tierA || tierB;
+        String liquidityTier = tierA ? "NIFTY_500" : (tierB ? "CATALYST_BYPASS" : "BLOCKED");
+
+        if (!priceOk) {
             reasons.add(String.format("Price ₹%.2f < ₹%.0f floor", ltp, properties.getMinPrice()));
+        } else if (!liquidityPassed) {
+            if (!inLiquidUniverse) {
+                reasons.add(String.format(
+                        "Outside Nifty 500 & failed Tier B bypass (Cat=%d, LiveTurn=₹%.1fCr, RVOL=%.1fx)",
+                        catalystScore, liveIntradayTurnoverCr, rvol));
+            } else {
+                reasons.add(String.format("Avg turnover ₹%.1f Cr < ₹%.0f Cr floor",
+                        avgTurnover20dCr, properties.getMinTurnoverCr()));
+            }
         }
 
         // 2. Exhaustion Filter (14-day Daily ATR budget)
@@ -88,7 +131,7 @@ public class SetupGuardrailService {
         }
 
         // 4. Execution Math & Minimum 1:2 Risk-to-Reward Check
-        ExecutionPlan plan = buildExecutionPlan(side, ltp, vwap, swingLow, swingHigh, pdh, pdl, dayHigh, dayLow);
+        ExecutionPlan plan = buildExecutionPlan(side, ltp, atr14, vwap, swingLow, swingHigh, pdh, pdl, dayHigh, dayLow);
         boolean rrPassed = plan != null && plan.rrRatio() >= properties.getMinRiskReward() && plan.quantity() > 0;
         if (side == TradeSide.NONE) {
             reasons.add("No directional bias");
@@ -110,7 +153,8 @@ public class SetupGuardrailService {
                 atrMultiple,
                 round2(avgTurnover20dCr),
                 round2(spreadPct),
-                List.copyOf(reasons)
+                List.copyOf(reasons),
+                liquidityTier
         );
         return new GuardrailEvaluation(status, plan, atrPenalty);
     }
@@ -118,6 +162,7 @@ public class SetupGuardrailService {
     ExecutionPlan buildExecutionPlan(
             TradeSide side,
             double ltp,
+            double atr14,
             double vwap,
             double swingLow,
             double swingHigh,
@@ -129,52 +174,63 @@ public class SetupGuardrailService {
         if (side == TradeSide.NONE || ltp <= 0) {
             return null;
         }
+        double entry = round2(ltp);
         double riskInr = properties.getCapitalInr() * (properties.getRiskPerTradePct() / 100.0);
+        double minSlDist = Math.max(0.05, round2(Math.max(entry * 0.005, Math.max(0.0, atr14) * 0.35)));
+        int maxNotionalQty = (int) Math.floor((properties.getCapitalInr() * 4.0) / entry);
 
         if (side == TradeSide.LONG) {
             double candidateStop = Math.max(
-                    vwap > 0 && vwap < ltp ? vwap * 0.998 : 0.0,
-                    swingLow > 0 && swingLow < ltp ? swingLow : 0.0
+                    vwap > 0 && vwap < entry ? vwap * 0.998 : 0.0,
+                    swingLow > 0 && swingLow < entry ? swingLow : 0.0
             );
-            if (candidateStop <= 0 || candidateStop >= ltp) {
-                candidateStop = dayLow > 0 && dayLow < ltp ? dayLow : round2(ltp * 0.99);
+            if (candidateStop <= 0 || candidateStop >= entry) {
+                candidateStop = dayLow > 0 && dayLow < entry ? dayLow : round2(entry * 0.99);
             }
             double stopLoss = round2(candidateStop);
-            double risk = round2(ltp - stopLoss);
+            if ((entry - stopLoss) < minSlDist) {
+                stopLoss = round2(Math.max(0.05, entry - minSlDist));
+            }
+            double risk = round2(entry - stopLoss);
             if (risk <= 0) return null;
 
-            double minTarget = round2(ltp + properties.getMinRiskReward() * risk);
+            double minTarget = round2(entry + properties.getMinRiskReward() * risk);
             // Major overhead resistance is Previous Day High (PDH) when above entry; ignore current candle's own intrabar wick
-            double overhead = pdh > ltp * 1.001 ? pdh : Double.MAX_VALUE;
+            double overhead = pdh > entry * 1.001 ? pdh : Double.MAX_VALUE;
 
             double effectiveTarget = (overhead < Double.MAX_VALUE && overhead >= minTarget)
                     ? round2(overhead)
                     : (overhead < Double.MAX_VALUE ? round2(overhead) : minTarget);
-            double reward = round2(effectiveTarget - ltp);
+            double reward = round2(effectiveTarget - entry);
             double rr = round2(reward / risk);
-            int qty = (int) Math.floor(riskInr / risk);
-            return new ExecutionPlan(TradeSide.LONG, round2(ltp), stopLoss, effectiveTarget, qty, round2(riskInr), risk, reward, rr);
+            int riskBasedQty = (int) Math.floor(riskInr / risk);
+            int finalQty = Math.max(1, Math.min(riskBasedQty, maxNotionalQty));
+            return new ExecutionPlan(TradeSide.LONG, entry, stopLoss, effectiveTarget, finalQty, round2(riskInr), risk, reward, rr);
         } else {
             double candidateStop = Double.MAX_VALUE;
-            if (vwap > ltp) candidateStop = Math.min(candidateStop, vwap * 1.002);
-            if (swingHigh > ltp) candidateStop = Math.min(candidateStop, swingHigh);
-            if (candidateStop == Double.MAX_VALUE || candidateStop <= ltp) {
-                candidateStop = dayHigh > ltp ? dayHigh : round2(ltp * 1.01);
+            if (vwap > entry) candidateStop = Math.min(candidateStop, vwap * 1.002);
+            if (swingHigh > entry) candidateStop = Math.min(candidateStop, swingHigh);
+            if (candidateStop == Double.MAX_VALUE || candidateStop <= entry) {
+                candidateStop = dayHigh > entry ? dayHigh : round2(entry * 1.01);
             }
             double stopLoss = round2(candidateStop);
-            double risk = round2(stopLoss - ltp);
+            if ((stopLoss - entry) < minSlDist) {
+                stopLoss = round2(entry + minSlDist);
+            }
+            double risk = round2(stopLoss - entry);
             if (risk <= 0) return null;
 
-            double minTarget = round2(ltp - properties.getMinRiskReward() * risk);
-            double supportFloor = (pdl > 0 && pdl < ltp * 0.999) ? pdl : 0.0;
+            double minTarget = round2(entry - properties.getMinRiskReward() * risk);
+            double supportFloor = (pdl > 0 && pdl < entry * 0.999) ? pdl : 0.0;
 
             double effectiveTarget = (supportFloor > 0 && supportFloor <= minTarget)
                     ? round2(supportFloor)
                     : (supportFloor > 0 ? round2(supportFloor) : Math.max(0.05, minTarget));
-            double reward = round2(ltp - effectiveTarget);
+            double reward = round2(entry - effectiveTarget);
             double rr = round2(reward / risk);
-            int qty = (int) Math.floor(riskInr / risk);
-            return new ExecutionPlan(TradeSide.SHORT, round2(ltp), stopLoss, effectiveTarget, qty, round2(riskInr), risk, reward, rr);
+            int riskBasedQty = (int) Math.floor(riskInr / risk);
+            int finalQty = Math.max(1, Math.min(riskBasedQty, maxNotionalQty));
+            return new ExecutionPlan(TradeSide.SHORT, entry, stopLoss, effectiveTarget, finalQty, round2(riskInr), risk, reward, rr);
         }
     }
 

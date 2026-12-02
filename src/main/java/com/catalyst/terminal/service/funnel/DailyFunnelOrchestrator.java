@@ -16,6 +16,7 @@ import com.catalyst.terminal.service.dhan.DhanMarketGateway;
 import com.catalyst.terminal.service.dhan.DhanWebSocketFeedService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -60,6 +61,12 @@ public class DailyFunnelOrchestrator {
     private final PipelineMetricsService metricsService;
     private final SseBroadcastService sseBroadcast;
     private final TelegramAlertService telegramAlertService;
+    private MarketEnrichmentService marketEnrichmentService;
+
+    @Autowired(required = false)
+    public void setMarketEnrichmentService(MarketEnrichmentService marketEnrichmentService) {
+        this.marketEnrichmentService = marketEnrichmentService;
+    }
 
     private final Map<String, FunnelCandidate> candidates = new ConcurrentHashMap<>();
     private final Map<String, TriggerSnapshot> firstTriggers = new ConcurrentHashMap<>();
@@ -172,6 +179,9 @@ public class DailyFunnelOrchestrator {
         if (!properties.isEnabled() || !NseCalendarUtil.isTradingDay(LocalDate.now(IST))) return;
         seedCandidatesFromArchiveAndWatchlist();
         sweepBseAnnouncements(LocalDate.now(IST).minusDays(1), LocalDate.now(IST));
+        if (marketEnrichmentService != null && !candidates.isEmpty()) {
+            marketEnrichmentService.preWarmMarketCaps(candidates.keySet());
+        }
         metricsService.recordEvent("FUNNEL", "INFO", "STAGE1",
                 "Morning catalyst sweep complete: " + candidates.size() + " candidate(s) queued.");
     }
@@ -367,6 +377,7 @@ public class DailyFunnelOrchestrator {
             double swingLow = indicatorService.findRecentSwingLow(intradaySession, 6, dayLow);
             double swingHigh = indicatorService.findRecentSwingHigh(intradaySession, 6, dayHigh);
 
+            double liveIntradayTurnoverCr = (cumVol * ltp) / 1e7;
             SetupGuardrailService.GuardrailEvaluation guardEval = guardrailService.evaluate(
                     instrumentService.isInLiquidUniverse(cand.symbol()),
                     avg20dTurnoverCr,
@@ -382,7 +393,11 @@ public class DailyFunnelOrchestrator {
                     dayLow,
                     spreadPct,
                     side,
-                    nowIst
+                    nowIst,
+                    cand.catalystScore(),
+                    liveIntradayTurnoverCr,
+                    rvol,
+                    null
             );
 
             ScoreBreakdown breakdown = scorerService.score(
@@ -408,8 +423,8 @@ public class DailyFunnelOrchestrator {
             double dayChgPct = prevClose > 0 ? TechnicalIndicatorService.round2(((ltp - prevClose) / prevClose) * 100.0) : 0.0;
             String trigger = buildTechnicalTrigger(side, ltp, vwap, orh, orl, rvol);
 
-            LocalDateTime nowIst = LocalDateTime.now(IST);
-            TriggerSnapshot lockedTrigger = resolveOrLockTrigger(today, cand.symbol(), side, ltp, guardEval.executionPlan(), nowIst);
+            LocalDateTime evalNowIst = LocalDateTime.now(IST);
+            TriggerSnapshot lockedTrigger = resolveOrLockTrigger(today, cand.symbol(), side, ltp, guardEval.executionPlan(), evalNowIst);
             double triggerPrice = lockedTrigger != null ? lockedTrigger.triggerPrice() : TechnicalIndicatorService.round2(ltp);
             LocalDateTime triggerTimeIst = lockedTrigger != null ? lockedTrigger.triggerTimeIst() : null;
             ExecutionPlan finalPlan = buildLockedExecutionPlan(guardEval.executionPlan(), lockedTrigger);
@@ -438,7 +453,7 @@ public class DailyFunnelOrchestrator {
                     breakdown,
                     guardEval.status(),
                     finalPlan,
-                    cand.enteredAt() != null ? cand.enteredAt() : nowIst,
+                    cand.enteredAt() != null ? cand.enteredAt() : evalNowIst,
                     triggerPrice,
                     triggerTimeIst
             ));

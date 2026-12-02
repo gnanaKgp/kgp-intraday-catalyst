@@ -39,6 +39,7 @@ class CatalystEvaluatorServiceTest {
     private LlmGateway llmGateway;
     private MarketDataGateway marketDataGateway;
     private NseFeedGateway feedGw;
+    private TelegramAlertService tg;
     private CatalystEvaluatorService evaluatorService;
 
     @BeforeEach
@@ -67,7 +68,7 @@ class CatalystEvaluatorServiceTest {
         llmGateway = Mockito.mock(LlmGateway.class);
         var metrics = new PipelineMetricsService(filingRepository, props);
         var sse = new SseBroadcastService();
-        var tg = Mockito.mock(TelegramAlertService.class);
+        tg = Mockito.mock(TelegramAlertService.class);
 
         evaluatorService = new CatalystEvaluatorService(
                 mapper, marketEnrichment, pdfExtractor, firewall, llmGateway,
@@ -108,7 +109,7 @@ class CatalystEvaluatorServiceTest {
         when(marketDataGateway.fetchSnapshot("TCS")).thenReturn(MarketSnapshot.empty("TCS"));
         when(llmGateway.evaluateFiling(eq("TCS"), anyString(), anyString(), any())).thenReturn(
                 new GeminiCatalystResult(
-                        "TCS", Direction.NEUTRAL, 120, FilingCategory.NOISE,
+                        "TCS", Direction.NEUTRAL, 120, FilingCategory.CORPORATE_ACTION,
                         null, null, true,
                         "Routine update", "No impact.", "None"
                 )
@@ -206,6 +207,56 @@ class CatalystEvaluatorServiceTest {
         ArgumentCaptor<String> payloadCaptor = ArgumentCaptor.forClass(String.class);
         verify(llmGateway).evaluateFiling(eq("BEL"), anyString(), payloadCaptor.capture(), any());
         assertEquals(headline, payloadCaptor.getValue());
+    }
+
+    @Test
+    void deduplicatesSameDayCrossExchangeFilingsWithoutSecondSaveOrTelegramAlert() {
+        when(marketDataGateway.fetchSnapshot("RVNL")).thenReturn(
+                new MarketSnapshot("RVNL", 420.0, 2.0, 85000.0, "DHAN", Instant.now())
+        );
+        when(llmGateway.evaluateFiling(eq("RVNL"), anyString(), anyString(), any())).thenReturn(
+                new GeminiCatalystResult(
+                        "RVNL", Direction.BULLISH, 88, FilingCategory.ORDER_WIN,
+                        850.0, 1.0, true,
+                        "Won Rs 850 Cr railway EPC order", "Strong order", "Delay"
+                )
+        );
+
+        CatalystFilingRecord first = evaluatorService.processLiveFiling(
+                "NSE_RVNL_001", "RVNL", "Rail Vikas Nigam Limited",
+                "RVNL bagged railway EPC order worth Rs 850 Cr", ""
+        );
+        // Second filing arrives hours later from BSE with different UID and slightly different wording
+        CatalystFilingRecord second = evaluatorService.processLiveFiling(
+                "BSE_RVNL_999", "RVNL", "Rail Vikas Nigam Limited",
+                "Rail Vikas Nigam receives EPC contract valued at Rs 850 Cr", ""
+        );
+
+        assertNotNull(first);
+        assertNotNull(second);
+        assertEquals(first.id(), second.id());
+        assertEquals(1L, filingRepository.countAll(), "Duplicate same-day order must not insert a 2nd row");
+        verify(tg, times(1)).notifyIfEligible(any());
+    }
+
+    @Test
+    void capsNoiseCategoryScoreAt39AndForcesNoiseTier() {
+        when(marketDataGateway.fetchSnapshot("TCS")).thenReturn(MarketSnapshot.empty("TCS"));
+        when(llmGateway.evaluateFiling(eq("TCS"), anyString(), anyString(), any())).thenReturn(
+                new GeminiCatalystResult(
+                        "TCS", Direction.BULLISH, 60, FilingCategory.NOISE,
+                        null, null, true,
+                        "Routine compliance intimation", "No material catalyst.", "None"
+                )
+        );
+
+        CatalystFilingRecord saved = evaluatorService.processLiveFiling(
+                "uid-noise-60", "TCS", "Tata Consultancy Services", "Routine compliance", ""
+        );
+
+        assertEquals(39, saved.catalystScore());
+        assertEquals(SignalTier.NOISE, saved.tier());
+        assertFalse(saved.isActionableIntraday());
     }
 
     private static byte[] createSamplePdfBytes(String text) throws Exception {

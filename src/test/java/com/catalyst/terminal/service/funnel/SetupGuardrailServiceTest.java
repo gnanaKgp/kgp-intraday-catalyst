@@ -65,5 +65,79 @@ class SetupGuardrailServiceTest {
         assertTrue(eval.status().passed(), "Reasons: " + eval.status().disqualificationReasons());
         assertEquals(10.0, eval.atrPenalty());
     }
+
+    @Test
+    void clampsMicroscopicStopLossToMinimumFloorAndRecomputesRr() {
+        // Raw swingLow is ₹0.05 below LTP=200.00; ATR14=10.0 => minSlDist = max(1.00, 3.50) = 3.50
+        // Clamped SL = 196.50, PDH = 205.00 => reward = 5.00 / 3.50 = 1.43R (< 2.0R minimum)
+        var eval = guardrails.evaluate(
+                true, 60.0, 200.0, 198.0, 10.0,
+                199.0, 199.95, 201.0, 205.0, 194.0,
+                201.0, 199.5, 0.04, TradeSide.LONG, LocalTime.of(10, 15)
+        );
+        assertNotNull(eval.executionPlan());
+        assertEquals(196.50, eval.executionPlan().stopLoss(), 0.01);
+        assertEquals(3.50, eval.executionPlan().riskPerShare(), 0.01);
+        assertEquals(1.43, eval.executionPlan().rrRatio(), 0.01);
+        assertFalse(eval.status().riskRewardPassed());
+    }
+
+    @Test
+    void capsPositionSizeAtFourTimesAccountCapital() {
+        FunnelProperties customProps = new FunnelProperties();
+        customProps.setCapitalInr(100_000.0);
+        customProps.setRiskPerTradePct(3.0); // ₹3,000 risk -> at 0.50 SL distance, riskBasedQty = 6,000 (₹6,00,000)
+        SetupGuardrailService svc = new SetupGuardrailService(customProps);
+
+        var eval = svc.evaluate(
+                true, 60.0, 100.0, 99.0, 1.0,
+                99.5, 99.95, 100.5, 105.0, 96.0,
+                100.5, 99.5, 0.04, TradeSide.LONG, LocalTime.of(10, 15)
+        );
+        assertNotNull(eval.executionPlan());
+        double notional = eval.executionPlan().entry() * eval.executionPlan().quantity();
+        assertTrue(notional <= customProps.getCapitalInr() * 4.0,
+                "Notional " + notional + " must not exceed 4x capital");
+        assertEquals(4000, eval.executionPlan().quantity());
+    }
+
+    @Test
+    void allowsNonNifty500HighConvictionCatalystRunnerViaTierBBypass() {
+        // Non-Nifty-500 with catalyst=95, liveTurnover=20Cr, RVOL=4.0, circuitHeadroom=8.0% => Tier B PASS
+        var eval = guardrails.evaluate(
+                false, 4.0, 510.0, 500.0, 12.0,
+                501.0, 498.0, 512.0, 540.0, 492.0,
+                512.0, 498.0, 0.04, TradeSide.LONG, LocalTime.of(10, 15),
+                95, 20.0, 4.0, 8.0
+        );
+        assertTrue(eval.status().liquidityPassed());
+        assertTrue(eval.status().passed(), "Reasons: " + eval.status().disqualificationReasons());
+        assertEquals("CATALYST_BYPASS", eval.status().liquidityTier());
+    }
+
+    @Test
+    void blocksNonNifty500WhenCatalystOrLiveTurnoverInsufficient() {
+        // Catalyst=70 (< 85) -> BLOCKED even with strong volume/turnover
+        var lowCat = guardrails.evaluate(
+                false, 4.0, 510.0, 500.0, 12.0,
+                501.0, 498.0, 512.0, 540.0, 492.0,
+                512.0, 498.0, 0.04, TradeSide.LONG, LocalTime.of(10, 15),
+                70, 20.0, 4.0, 8.0
+        );
+        assertFalse(lowCat.status().liquidityPassed());
+        assertFalse(lowCat.status().passed());
+        assertEquals("BLOCKED", lowCat.status().liquidityTier());
+
+        // Live turnover=3 Cr (< 15 Cr) -> BLOCKED even with catalyst=95
+        var lowTurn = guardrails.evaluate(
+                false, 4.0, 510.0, 500.0, 12.0,
+                501.0, 498.0, 512.0, 540.0, 492.0,
+                512.0, 498.0, 0.04, TradeSide.LONG, LocalTime.of(10, 15),
+                95, 3.0, 4.0, 8.0
+        );
+        assertFalse(lowTurn.status().liquidityPassed());
+        assertFalse(lowTurn.status().passed());
+        assertEquals("BLOCKED", lowTurn.status().liquidityTier());
+    }
 }
 

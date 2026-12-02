@@ -258,6 +258,7 @@ public class BacktestService {
             double swingLow = indicatorService.findRecentSwingLow(barsUpToNow, 6, runningLow);
             double swingHigh = indicatorService.findRecentSwingHigh(barsUpToNow, 6, runningHigh);
 
+            double liveIntradayTurnoverCr = (cumVol * ltp) / 1e7;
             SetupGuardrailService.GuardrailEvaluation guardEval = guardrailService.evaluate(
                     inLiquidUniverse,
                     avg20dTurnoverCr,
@@ -273,7 +274,11 @@ public class BacktestService {
                     runningLow,
                     0.04,
                     side,
-                    barTime
+                    barTime,
+                    catalystScore,
+                    liveIntradayTurnoverCr,
+                    rvol,
+                    null
             );
 
             ScoreBreakdown breakdown = scorerService.score(
