@@ -2,12 +2,14 @@ package com.catalyst.terminal.controller;
 
 import com.catalyst.terminal.config.AppProperties;
 import com.catalyst.terminal.model.PipelineEvent;
+import com.catalyst.terminal.service.EodReportService;
 import com.catalyst.terminal.service.PipelineMetricsService;
 import com.catalyst.terminal.service.SseBroadcastService;
 import com.catalyst.terminal.service.TelegramAlertService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -17,7 +19,9 @@ import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -36,6 +40,7 @@ public class SystemController {
     private final PipelineMetricsService metricsService;
     private final SseBroadcastService sseBroadcastService;
     private final TelegramAlertService telegramAlertService;
+    private final EodReportService eodReportService;
 
     @Value("${logging.file.name:logs/catalyst-terminal.log}")
     private String logFilePath;
@@ -44,12 +49,14 @@ public class SystemController {
             AppProperties properties,
             PipelineMetricsService metricsService,
             SseBroadcastService sseBroadcastService,
-            TelegramAlertService telegramAlertService
+            TelegramAlertService telegramAlertService,
+            EodReportService eodReportService
     ) {
         this.properties = properties;
         this.metricsService = metricsService;
         this.sseBroadcastService = sseBroadcastService;
         this.telegramAlertService = telegramAlertService;
+        this.eodReportService = eodReportService;
     }
 
     @GetMapping("/status")
@@ -160,6 +167,28 @@ public class SystemController {
                 "configured", true,
                 "message", ok ? "Test alert sent to Telegram." : "Telegram API call failed."
         )));
+    }
+
+    @PostMapping("/telegram/report")
+    public ResponseEntity<EodReportService.ReportResult> sendEodReportToTelegram(
+            @RequestParam(defaultValue = "pdf") String format
+    ) {
+        return ResponseEntity.ok(eodReportService.sendEodReportToTelegram(format));
+    }
+
+    @GetMapping("/report/download")
+    public ResponseEntity<byte[]> downloadEodReport(
+            @RequestParam(defaultValue = "pdf") String format
+    ) {
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        boolean isCsv = "csv".equalsIgnoreCase(format);
+        byte[] bytes = eodReportService.generateReportBytes(today, format);
+        String filename = "nse-eod-report-" + today + (isCsv ? ".csv" : ".pdf");
+        MediaType mediaType = isCsv ? MediaType.parseMediaType("text/csv; charset=UTF-8") : MediaType.APPLICATION_PDF;
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"")
+                .contentType(mediaType)
+                .body(bytes);
     }
 }
 

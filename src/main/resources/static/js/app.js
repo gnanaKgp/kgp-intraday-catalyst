@@ -642,6 +642,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
     el.funnelShowAll.addEventListener('change', () => renderFunnelSnapshot(lastFunnelSnapshot));
 
+    document.getElementById('btnSendEod')?.addEventListener('click', async () => {
+        const btn = document.getElementById('btnSendEod');
+        btn.disabled = true;
+        btn.textContent = 'Sending...';
+        try {
+            const res = await fetch('/api/system/telegram/report?format=pdf', { method: 'POST' });
+            const data = await res.json();
+            showToast(data.message || 'EOD report sent to Telegram');
+        } catch (err) {
+            showToast('Failed to send EOD report');
+        } finally {
+            btn.disabled = false;
+            btn.textContent = 'EOD Report';
+        }
+    });
+
     el.btnRunFunnelScan.addEventListener('click', async () => {
         const btn = el.btnRunFunnelScan;
         btn.disabled = true;

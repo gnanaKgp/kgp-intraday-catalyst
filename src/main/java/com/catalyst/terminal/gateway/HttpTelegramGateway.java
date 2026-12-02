@@ -6,14 +6,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -60,6 +63,63 @@ public class HttpTelegramGateway implements TelegramGateway {
             log.warn("Telegram send failed: {}", e.getMessage());
         }
         return false;
+    }
+
+    @Override
+    public boolean sendDocument(
+            String botToken,
+            String chatId,
+            String filename,
+            String contentType,
+            byte[] content,
+            String caption
+    ) {
+        if (content == null || content.length == 0) {
+            return false;
+        }
+        try {
+            String boundary = "----CatalystBoundary" + UUID.randomUUID().toString().replace("-", "");
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+
+            writeFormField(body, boundary, "chat_id", chatId.trim());
+            if (caption != null && !caption.isBlank()) {
+                writeFormField(body, boundary, "caption", caption);
+                writeFormField(body, boundary, "parse_mode", "HTML");
+            }
+            body.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+            body.write(("Content-Disposition: form-data; name=\"document\"; filename=\"" + filename + "\"\r\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            body.write(("Content-Type: " + (contentType != null ? contentType : "application/octet-stream") + "\r\n\r\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            body.write(content);
+            body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+
+            String url = "https://api.telegram.org/bot" + botToken.trim() + "/sendDocument";
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    .timeout(Duration.ofSeconds(15))
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
+                    .build();
+
+            HttpResponse<String> res = httpClientSupplier.get()
+                    .sendAsync(req, HttpResponse.BodyHandlers.ofString())
+                    .get(15, TimeUnit.SECONDS);
+
+            if (res.statusCode() == 200) {
+                return true;
+            }
+            log.warn("Telegram sendDocument returned HTTP {}: {}", res.statusCode(), res.body());
+        } catch (Exception e) {
+            log.warn("Telegram sendDocument failed: {}", e.getMessage());
+        }
+        return false;
+    }
+
+    private static void writeFormField(ByteArrayOutputStream out, String boundary, String name, String value) throws Exception {
+        out.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+        out.write(("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+        out.write((value + "\r\n").getBytes(StandardCharsets.UTF_8));
     }
 
     @Override
