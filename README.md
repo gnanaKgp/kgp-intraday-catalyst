@@ -84,17 +84,20 @@ sequenceDiagram
 ## End-to-End Application Flow
 
 ### 1. Catalyst Ingestion & AI Scoring (Continuous)
-1. **Feed Polling & Manual Submission**
+1. **Feed Polling & Automatic PDF Extraction**
    - `NseFeedPoller` polls NSE and BSE corporate announcement RSS feeds every **3 seconds**, deduplicating filings by `filing_uid` against H2 `catalyst_filings`.
-   - Manual text and PDF filings can be analyzed on demand via `POST /api/analyze` and `POST /api/analyze/pdf` (`PdfExtractorService` extracts up to 6 pages / 10,000 characters via Apache PDFBox).
-2. **Pre-LLM Firewall (`CatalystFirewall`)**
-   - `0ms` pattern filter that drops routine compliance noise (board meeting intimations, trading window closures, etc.) while passing high-impact events (Order Wins, Joint Ventures, Earnings Beats, USFDA/SEBI updates, Management/Auditor changes, Block Deals).
+   - `InstrumentMappingService` validates symbols against `DhanInstrumentService` (`2,808` `NSE_EQ` securities) and resolves truncated prefixes (e.g. `MAN` → `MANINDS`) via normalized company name lookup.
+   - For high-impact filings matching `CatalystFirewall.isHighValueForPdf(...)` (`order`, `award`, `contract`, `loi`, `jv`, `results`, `acquisition`, `usfda`, `capex`, etc.) with a `.pdf` attachment, `HttpNseFeedGateway` downloads the PDF (`3s` connect / `5s` read timeout, `5 MB` cap) and `PdfExtractorService` extracts up to **3 pages / 6,000 characters** to enrich the prompt before scoring (falling back to the RSS headline on any error).
+   - Manual text and PDF filings can also be analyzed on demand via `POST /api/analyze` and `POST /api/analyze/pdf` (up to 6 pages / 10,000 chars).
+2. **Pre-LLM Firewall & Full-Day Cross-Exchange Deduplication**
+   - `CatalystFirewall` drops routine compliance noise in `0ms` before calling Gemini.
+   - `CatalystEvaluatorService` deduplicates across NSE & BSE over the **entire current trading day** (reset at `00:00 IST`) using both `(symbol:headlineFingerprint)` and `(symbol:category:roundedOrderValueCr)` so cross-exchange duplicates never insert extra rows or fire repeat Telegram alerts.
 3. **LLM Evaluation (`GeminiLlmGateway` → `CatalystEvaluatorService`)**
-   - Evaluates filings with `gemini-3.8-flash` (automatic fallback to `gemini-3.5-flash-lite`) using a strict JSON `responseSchema`, outputting:
-     - `catalyst_score` (`0–100`), `signal_tier` (`HIGH_CONVICTION` / `WATCHLIST` / `NOISE`), `direction` (`BULLISH` / `BEARISH` / `NEUTRAL`), `category`, `order_value_cr`, `order_to_mcap_pct`, `is_actionable_intraday`, `headline_summary`, `institutional_rationale`, and `key_risk`.
+   - Evaluates filings with **`gemini-3.5-flash-lite`** using a strict JSON `responseSchema`, outputting `catalyst_score` (`0–100`), `signal_tier`, `direction`, `category`, `order_value_cr`, `order_to_mcap_pct`, `is_actionable_intraday`, `headline_summary`, `institutional_rationale`, and `key_risk`.
+   - Enforces a deterministic **`NOISE` cap**: if `category == NOISE`, forces `catalyst_score <= 39`, `tier = NOISE`, and `is_actionable_intraday = false`.
    - On upstream Gemini `503` errors, bogus `NOISE` records are **not** saved: live filings are queued for a 30s retry (up to 3 retries), and manual `/api/analyze` returns HTTP `503`.
-4. **Live Market Enrichment & Alerts**
-   - `MarketEnrichmentService` enriches filings with **LTP**, **day change %**, and **Market Cap (`₹ Cr`)** using the fallback chain: **Dhan WebSocket → Dhan REST → Yahoo Finance**.
+4. **Live Market Enrichment & Persistent 7-Day MCap Cache**
+   - `MarketEnrichmentService` enriches filings with **LTP**, **day change %**, and **Market Cap (`₹ Cr`)** using **Dhan WebSocket → Dhan REST → Yahoo Finance**, backed by a **7-day H2 `symbol_fundamentals` cache** (`SymbolFundamentalsRepository`) and pre-warmed at `08:00 IST` so `order_to_mcap_pct` is grounded on the first pass.
    - Persists to H2 (`./data/catalystdb` with 365-day retention), pushes real-time updates to the UI via SSE (`/api/stream/catalysts`), and triggers `TelegramAlertService` (`score >= 70` general, `>= 40` for Watchlist symbols).
 
 ---
@@ -113,11 +116,12 @@ All scheduled stages are guarded by `NseCalendarUtil.isTradingDay()` (skips week
 | Time (IST) | Stage | Action |
 |---|---|---|
 | **07:50** | Token Refresh | `DhanAuthService` refreshes DhanHQ JWT via TOTP |
-| **08:00** | Catalyst Sweep | Collects recent high-conviction catalyst stocks + watchlist candidates |
+| **08:00** | Catalyst Sweep | Collects last 2 days (`score >= 40`) + watchlist + BSE filings, and pre-warms `symbol_fundamentals` |
 | **09:07** | Pre-Market Prep | Refreshes prior-day daily candles (`PDH`, `PDL`, `prevClose`, `ATR14`, 20d avg turnover) |
 | **09:15–09:29** | Opening Range (ORB) | Locks 15-minute Opening Range High/Low (`ORH` / `ORL`) from 5m bars |
-| **09:30–15:15** | Live Ranker (every 60s) | Computes indicators, composite scores, guardrails, and execution plans; persists snapshots to H2 `funnel_setups` |
+| **09:30–15:15** | Live Ranker (every 60s) | Computes indicators, composite scores, guardrails, and execution plans; locks first `triggerPrice` & `triggerTimeIst` in H2 `funnel_setups` |
 | **15:15+** | After Hours | Transitions to `AFTER_HOURS`; manual scans and historical backtests remain active |
+| **15:20** | EOD Telegram Report | `EodReportService` sends consolidated **CSV** (or PDF) with Funnel `[GRD]`/`[BYP]`/`[NO-GRD]` setups, MFE/MAE/EOD% outcomes, and Positive (`BULLISH`) Tape |
 
 #### Technical Indicators (`TechnicalIndicatorService`)
 Computes `ATR14`, 20-day average turnover (`₹ Cr`), time-normalized `RVOL`, 15m `ORH`/`ORL`, intraday `VWAP`, `PDH`/`PDL`, and 5-minute Relative Strength (`RS`) vs Nifty / sector indices.
@@ -128,10 +132,15 @@ $$\text{Score} = 0.25 \times \text{Catalyst} + 0.25 \times \text{RVOL} + 0.25 \t
 - Setups must pass all guardrails and score **`> 75.0`** (strict) to qualify as ranked actionable setups (top 10).
 
 #### Institutional Guardrails & Execution Math (`SetupGuardrailService`)
-1. **Liquidity Floor:** Nifty 500 constituent, 20-day avg turnover `>= ₹20 Cr`, LTP `>= ₹50`.
+1. **Two-Tier Liquidity Gate:**
+   - **Tier A (`NIFTY_500`):** Nifty 500 constituent, 20-day avg turnover `>= ₹20 Cr`, `LTP >= ₹50`.
+   - **Tier B (`CATALYST_BYPASS`):** Non-Nifty-500 with `catalystScore >= 85`, `LTP >= ₹50`, live intraday turnover `>= ₹15 Cr` (`dayVolume * ltp / 1e7`), `RVOL >= 2.5x`, and `circuitHeadroomPct >= 5.0%` (when available).
 2. **ATR Exhaustion Filter:** `> 2.0x–2.5x` 14d ATR move applies a `-10` score penalty; `> 2.5x` applies `-45` and a hard block.
 3. **Midday Chop Mute:** Suppresses non-VWAP-pullback breakouts between **11:30–13:30 IST**.
-4. **Minimum 1:2 Risk-to-Reward:** Sizes position quantity to `riskPerTradePct` (default `1.0%`) of `capitalInr` (default `₹1,00,000`) and verifies `>= 2.0R` against `PDH`/`PDL` overhead resistance/support.
+4. **Stop-Loss Floor, 4× Leverage Cap & Minimum 1:2 Risk-to-Reward:**
+   - Enforces minimum SL distance `max(0.5% of entry, 0.35 × ATR14)` and recomputes `R:R` from the clamped stop against `PDH`/`PDL`.
+   - Caps position size at `min(riskBasedQty, floor(4.0 × capitalInr / entry))` (max 4× MIS notional deployment).
+   - `DailyFunnelOrchestrator` & `FunnelSetupRepository` lock `triggerPrice`, `triggerTimeIst`, `stopLoss`, `target`, and `quantity` on the first qualifying tick and preserve them across subsequent 60s updates.
 
 ---
 
@@ -155,7 +164,8 @@ $$\text{Score} = 0.25 \times \text{Catalyst} + 0.25 \times \text{RVOL} + 0.25 \t
 | **Funnel** | `GET /api/funnel/history`, `POST /api/funnel/dhan/refresh` | H2 setup history & manual Dhan TOTP refresh |
 | **Backtest** | `POST /api/backtest/run` | Run zero-lookahead historical strategy backtest |
 | **Watchlist** | `GET/POST/DELETE /api/watchlist/**` | Manage pinned watchlist symbols |
-| **System** | `GET /api/system/status`, `/api/system/events`, `/api/system/logs` | Health, pipeline events, and live log tail |
+| **System** | `GET /api/system/status`, `/api/system/events`, `/api/system/logs`, `/api/system/logs/raw` | Health, pipeline events, JSON log tail, and full plain-text log tab |
+| **EOD Reports** | `POST /api/system/telegram/report?format=csv\|pdf`, `GET /api/system/report/download?format=csv\|pdf` | Send consolidated Funnel + Positive Tape report to Telegram or download directly |
 
 ---
 
@@ -170,7 +180,7 @@ $$\text{Score} = 0.25 \times \text{Catalyst} + 0.25 \times \text{RVOL} + 0.25 \t
 
 ### Running Unit Tests
 ```bash
-mvn test "-Dtest=CatalystFirewallTest,TotpUtilTest,DhanWebSocketFeedServiceTest,BacktestServiceTest,CompositeScorerServiceTest,SetupGuardrailServiceTest,TechnicalIndicatorServiceTest"
+mvn test "-Dtest=InstrumentMappingServiceTest,MarketEnrichmentServiceTest,SetupGuardrailServiceTest,BacktestServiceTest,FunnelSetupRepositoryTest,EodReportServiceTest,CatalystEvaluatorServiceTest,NseFeedPollerTest,CatalystFirewallTest,TotpUtilTest,DhanWebSocketFeedServiceTest,CompositeScorerServiceTest,TechnicalIndicatorServiceTest"
 ```
 
 ### Oracle Cloud Deployment
