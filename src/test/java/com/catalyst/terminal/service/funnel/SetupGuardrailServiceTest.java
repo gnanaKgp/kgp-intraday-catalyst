@@ -139,5 +139,41 @@ class SetupGuardrailServiceTest {
         assertFalse(lowTurn.status().passed());
         assertEquals("BLOCKED", lowTurn.status().liquidityTier());
     }
+
+    @Test
+    void blocksLiveLongSetupWithin2PctOfUpperCircuitAndPassesWith8PctHeadroom() {
+        double ltp = 510.0;
+        double ucl2Pct = 520.20; // 2.0% headroom
+        Double headroom2Pct = DailyFunnelOrchestrator.computeCircuitHeadroomPct(TradeSide.LONG, ltp, ucl2Pct, 450.0);
+        assertNotNull(headroom2Pct);
+        assertEquals(2.0, headroom2Pct, 0.01);
+
+        var blocked = guardrails.evaluate(
+                false, 4.0, ltp, 500.0, 12.0,
+                501.0, 498.0, 512.0, 540.0, 492.0,
+                512.0, 498.0, 0.04, TradeSide.LONG, LocalTime.of(10, 15),
+                95, 20.0, 4.0, headroom2Pct
+        );
+        assertFalse(blocked.status().liquidityPassed());
+        assertFalse(blocked.status().passed());
+        assertEquals("BLOCKED", blocked.status().liquidityTier());
+        assertTrue(blocked.status().disqualificationReasons().stream()
+                .anyMatch(r -> r.contains("Circuit headroom")));
+
+        double ucl8Pct = 550.80; // 8.0% headroom
+        Double headroom8Pct = DailyFunnelOrchestrator.computeCircuitHeadroomPct(TradeSide.LONG, ltp, ucl8Pct, 450.0);
+        assertNotNull(headroom8Pct);
+        assertEquals(8.0, headroom8Pct, 0.01);
+
+        var passed = guardrails.evaluate(
+                false, 4.0, ltp, 500.0, 12.0,
+                501.0, 498.0, 512.0, 540.0, 492.0,
+                512.0, 498.0, 0.04, TradeSide.LONG, LocalTime.of(10, 15),
+                95, 20.0, 4.0, headroom8Pct
+        );
+        assertTrue(passed.status().liquidityPassed());
+        assertTrue(passed.status().passed(), "Reasons: " + passed.status().disqualificationReasons());
+        assertEquals("CATALYST_BYPASS", passed.status().liquidityTier());
+    }
 }
 

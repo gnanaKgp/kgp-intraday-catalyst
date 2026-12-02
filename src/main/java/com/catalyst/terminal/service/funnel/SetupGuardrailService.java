@@ -95,9 +95,13 @@ public class SetupGuardrailService {
             reasons.add(String.format("Price ₹%.2f < ₹%.0f floor", ltp, properties.getMinPrice()));
         } else if (!liquidityPassed) {
             if (!inLiquidUniverse) {
-                reasons.add(String.format(
-                        "Outside Nifty 500 & failed Tier B bypass (Cat=%d, LiveTurn=₹%.1fCr, RVOL=%.1fx)",
-                        catalystScore, liveIntradayTurnoverCr, rvol));
+                if (!circuitOk) {
+                    reasons.add(String.format("Circuit headroom %.1f%% < 5.0%% limit", circuitHeadroomPct));
+                } else {
+                    reasons.add(String.format(
+                            "Outside Nifty 500 & failed Tier B bypass (Cat=%d, LiveTurn=₹%.1fCr, RVOL=%.1fx)",
+                            catalystScore, liveIntradayTurnoverCr, rvol));
+                }
             } else {
                 reasons.add(String.format("Avg turnover ₹%.1f Cr < ₹%.0f Cr floor",
                         avgTurnover20dCr, properties.getMinTurnoverCr()));

@@ -28,6 +28,7 @@ public class DhanMarketGateway {
 
     private static final Logger log = LoggerFactory.getLogger(DhanMarketGateway.class);
     private static final String BASE_URL = "https://api.dhan.co/v2";
+    private static final java.time.ZoneId IST = java.time.ZoneId.of("Asia/Kolkata");
 
     private final DhanAuthService authService;
     private final Supplier<HttpClient> httpClientSupplier;
@@ -35,7 +36,10 @@ public class DhanMarketGateway {
     private final Map<String, CachedCandles> dailyCache = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<String, CachedCandles> intradayCache = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<String, CachedMcap> companyMcapCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, CircuitLimits> circuitLimitsCache = new java.util.concurrent.ConcurrentHashMap<>();
     private volatile long lastRequestMs = 0L;
+
+    public record CircuitLimits(double upperCircuitLimit, double lowerCircuitLimit, LocalDate sessionDate) {}
 
     public DhanMarketGateway(
             DhanAuthService authService,
@@ -215,10 +219,23 @@ public class DhanMarketGateway {
 
     private record CachedCandles(List<Candle> candles, Instant fetchedAt) {}
 
-    private void parseSegmentQuotes(JsonNode segNode, String segment, Map<String, DhanQuote> out) {
+    public Optional<CircuitLimits> getCachedCircuitLimits(String securityId) {
+        if (securityId == null || securityId.isBlank()) {
+            return Optional.empty();
+        }
+        CircuitLimits cached = circuitLimitsCache.get(securityId.trim());
+        if (cached != null && LocalDate.now(IST).equals(cached.sessionDate())
+                && (cached.upperCircuitLimit() > 0 || cached.lowerCircuitLimit() > 0)) {
+            return Optional.of(cached);
+        }
+        return Optional.empty();
+    }
+
+    void parseSegmentQuotes(JsonNode segNode, String segment, Map<String, DhanQuote> out) {
         if (segNode == null || !segNode.isObject()) return;
         Iterator<Map.Entry<String, JsonNode>> fields = segNode.fields();
         Instant now = Instant.now();
+        LocalDate todayIst = LocalDate.now(IST);
         while (fields.hasNext()) {
             Map.Entry<String, JsonNode> entry = fields.next();
             String secId = entry.getKey();
@@ -233,6 +250,25 @@ public class DhanMarketGateway {
             double high = ohlc.path("high").asDouble(ltp);
             double low = ohlc.path("low").asDouble(ltp);
             double prevClose = ohlc.path("close").asDouble(ltp);
+
+            double upperCircuitLimit = q.path("upper_circuit_limit").asDouble(0.0);
+            double lowerCircuitLimit = q.path("lower_circuit_limit").asDouble(0.0);
+            if (upperCircuitLimit > 0 || lowerCircuitLimit > 0) {
+                CircuitLimits prevLimits = circuitLimitsCache.get(secId);
+                double ucl = upperCircuitLimit > 0 ? upperCircuitLimit
+                        : (prevLimits != null && todayIst.equals(prevLimits.sessionDate()) ? prevLimits.upperCircuitLimit() : 0.0);
+                double lcl = lowerCircuitLimit > 0 ? lowerCircuitLimit
+                        : (prevLimits != null && todayIst.equals(prevLimits.sessionDate()) ? prevLimits.lowerCircuitLimit() : 0.0);
+                circuitLimitsCache.put(secId, new CircuitLimits(ucl, lcl, todayIst));
+                upperCircuitLimit = ucl;
+                lowerCircuitLimit = lcl;
+            } else {
+                Optional<CircuitLimits> cached = getCachedCircuitLimits(secId);
+                if (cached.isPresent()) {
+                    upperCircuitLimit = cached.get().upperCircuitLimit();
+                    lowerCircuitLimit = cached.get().lowerCircuitLimit();
+                }
+            }
 
             double bestBid = 0.0;
             double bestAsk = 0.0;
@@ -250,7 +286,7 @@ public class DhanMarketGateway {
 
             out.put(secId, new DhanQuote(
                     secId, segment, ltp, atp, volume, open, high, low, prevClose,
-                    buyQty, sellQty, bestBid, bestAsk, spreadPct, now
+                    buyQty, sellQty, bestBid, bestAsk, spreadPct, upperCircuitLimit, lowerCircuitLimit, now
             ));
         }
     }

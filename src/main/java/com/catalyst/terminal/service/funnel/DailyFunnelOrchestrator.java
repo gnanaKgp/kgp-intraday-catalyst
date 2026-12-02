@@ -208,8 +208,22 @@ public class DailyFunnelOrchestrator {
                 flagged++;
             }
         }
+        warmCircuitLimits();
         metricsService.recordEvent("FUNNEL", "INFO", "STAGE2",
                 "Pre-market filter flagged " + flagged + " liquid gapper(s); total pool: " + candidates.size());
+    }
+
+    void warmCircuitLimits() {
+        if (candidates.isEmpty()) return;
+        List<String> missingSecIds = new ArrayList<>();
+        for (String symbol : candidates.keySet()) {
+            instrumentService.getSecurityId(symbol)
+                    .filter(secId -> marketGateway.getCachedCircuitLimits(secId).isEmpty())
+                    .ifPresent(missingSecIds::add);
+        }
+        if (!missingSecIds.isEmpty()) {
+            marketGateway.fetchQuotes(missingSecIds, List.of());
+        }
     }
 
     /**
@@ -346,6 +360,15 @@ public class DailyFunnelOrchestrator {
             double atp = quote != null && quote.atp() > 0 ? quote.atp() : ltp;
             double spreadPct = quote != null ? quote.spreadPct() : 0.0;
 
+            DhanQuote restQuote = restQuotes.get(secId);
+            DhanMarketGateway.CircuitLimits cachedLimits = marketGateway.getCachedCircuitLimits(secId).orElse(null);
+            double ucl = restQuote != null && restQuote.upperCircuitLimit() > 0 ? restQuote.upperCircuitLimit()
+                    : (quote != null && quote.upperCircuitLimit() > 0 ? quote.upperCircuitLimit()
+                    : (cachedLimits != null ? cachedLimits.upperCircuitLimit() : 0.0));
+            double lcl = restQuote != null && restQuote.lowerCircuitLimit() > 0 ? restQuote.lowerCircuitLimit()
+                    : (quote != null && quote.lowerCircuitLimit() > 0 ? quote.lowerCircuitLimit()
+                    : (cachedLimits != null ? cachedLimits.lowerCircuitLimit() : 0.0));
+
             double atr14 = indicatorService.computeAtr14(daily);
             double avg20dVol = indicatorService.computeAvgDailyVolume(daily, 20);
             double avg20dTurnoverCr = indicatorService.computeAvgDailyTurnoverCr(daily, 20);
@@ -378,6 +401,7 @@ public class DailyFunnelOrchestrator {
             double swingHigh = indicatorService.findRecentSwingHigh(intradaySession, 6, dayHigh);
 
             double liveIntradayTurnoverCr = (cumVol * ltp) / 1e7;
+            Double circuitHeadroomPct = computeCircuitHeadroomPct(side, ltp, ucl, lcl);
             SetupGuardrailService.GuardrailEvaluation guardEval = guardrailService.evaluate(
                     instrumentService.isInLiquidUniverse(cand.symbol()),
                     avg20dTurnoverCr,
@@ -397,7 +421,7 @@ public class DailyFunnelOrchestrator {
                     cand.catalystScore(),
                     liveIntradayTurnoverCr,
                     rvol,
-                    null
+                    circuitHeadroomPct
             );
 
             ScoreBreakdown breakdown = scorerService.score(
@@ -461,7 +485,7 @@ public class DailyFunnelOrchestrator {
 
         evaluated.sort(Comparator.comparingDouble(FunnelSetupRecord::compositeScore).reversed());
         List<FunnelSetupRecord> top = evaluated.stream()
-                .filter(s -> s.guardrails().passed() && s.compositeScore() > properties.getMinCompositeScore())
+                .filter(s -> s.guardrails().passed() && s.compositeScore() >= properties.getMinCompositeScore())
                 .limit(properties.getMaxRankedSetups())
                 .toList();
 
@@ -474,7 +498,7 @@ public class DailyFunnelOrchestrator {
         alertNewTopSetups(top);
 
         metricsService.recordEvent("FUNNEL", top.isEmpty() ? "INFO" : "SUCCESS", "RANKER",
-                String.format("Funnel scan evaluated %d candidate(s): %d passed (> %.0f score & all guardrails).",
+                String.format("Funnel scan evaluated %d candidate(s): %d passed (>= %.0f score & all guardrails).",
                         evaluated.size(), top.size(), properties.getMinCompositeScore()));
 
         return getSnapshot();
@@ -685,6 +709,16 @@ public class DailyFunnelOrchestrator {
                 TechnicalIndicatorService.round2(rewardPerShare),
                 rr
         );
+    }
+
+    static Double computeCircuitHeadroomPct(TradeSide side, double ltp, double upperCircuitLimit, double lowerCircuitLimit) {
+        if (ltp <= 0 || side == null || side == TradeSide.NONE) {
+            return null;
+        }
+        if (side == TradeSide.LONG) {
+            return upperCircuitLimit > 0 ? ((upperCircuitLimit - ltp) / ltp) * 100.0 : null;
+        }
+        return lowerCircuitLimit > 0 ? ((ltp - lowerCircuitLimit) / ltp) * 100.0 : null;
     }
 
     private record TriggerSnapshot(

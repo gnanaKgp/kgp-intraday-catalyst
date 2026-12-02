@@ -286,7 +286,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const g = s.guardrails || {};
         const p = s.executionPlan;
         const b = s.scoreBreakdown || {};
-        const passed = Boolean(g.passed) && s.compositeScore > 75;
+        const passed = Boolean(g.passed) && s.compositeScore >= 75;
         const cls = `${esc(s.side)} ${passed ? '' : 'DISQUALIFIED'}`;
         const reasons = (g.disqualificationReasons || []).length
             ? `<div class="guardrail-reasons">Guardrails: ${g.disqualificationReasons.map(esc).join(' • ')}</div>`
@@ -298,7 +298,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 <div class="card-title-group">
                     <span class="ticker">${esc(s.symbol)} — ${esc(s.side)}</span>
                     <span class="badge badge-cat">${esc(s.sector || 'NIFTY')}</span>
-                    <span class="badge ${passed ? 'badge-BULLISH' : 'badge-NEUTRAL'}">${passed ? 'PASS >75' : 'FILTERED'}</span>
+                    <span class="badge ${passed ? 'badge-BULLISH' : 'badge-NEUTRAL'}">${passed ? 'PASS &ge;75' : 'FILTERED'}</span>
                 </div>
                 <div class="score-box">
                     <span class="num">${Number(s.compositeScore || 0).toFixed(1)}</span>

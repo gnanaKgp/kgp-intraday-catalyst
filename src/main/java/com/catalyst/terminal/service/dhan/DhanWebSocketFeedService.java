@@ -235,11 +235,12 @@ public class DhanWebSocketFeedService implements WebSocket.Listener {
                         secId, segment, ltp, prev.atp(), prev.volume(),
                         prev.open(), Math.max(prev.high(), ltp), Math.min(prev.low(), ltp),
                         prev.prevClose(), prev.totalBuyQty(), prev.totalSellQty(),
-                        prev.bestBid(), prev.bestAsk(), prev.spreadPct(), Instant.now()
+                        prev.bestBid(), prev.bestAsk(), prev.spreadPct(),
+                        prev.upperCircuitLimit(), prev.lowerCircuitLimit(), Instant.now()
                 ));
             } else {
                 liveQuotes.put(secId, new DhanQuote(
-                        secId, segment, ltp, ltp, 0, ltp, ltp, ltp, ltp, 0, 0, 0, 0, 0, Instant.now()
+                        secId, segment, ltp, ltp, 0, ltp, ltp, ltp, ltp, 0, 0, 0, 0, 0, 0.0, 0.0, Instant.now()
                 ));
             }
         } else if ((responseCode == 4 || responseCode == 8) && buf.remaining() >= 42) {
@@ -282,7 +283,10 @@ public class DhanWebSocketFeedService implements WebSocket.Listener {
 
             liveQuotes.put(secId, new DhanQuote(
                     secId, segment, ltp, atp, vol, open, high, low, close,
-                    buyQty, sellQty, bestBid, bestAsk, spreadPct, Instant.now()
+                    buyQty, sellQty, bestBid, bestAsk, spreadPct,
+                    prev != null ? prev.upperCircuitLimit() : 0.0,
+                    prev != null ? prev.lowerCircuitLimit() : 0.0,
+                    Instant.now()
             ));
         }
     }

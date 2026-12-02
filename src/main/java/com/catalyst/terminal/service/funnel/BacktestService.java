@@ -304,7 +304,7 @@ public class BacktestService {
             ExecutionPlan plan = scalePlan(guardEval.executionPlan(), capitalInr, riskPct);
             if (plan == null) continue;
 
-            boolean passedAll = guardEval.status().passed() && breakdown.compositeTotal() > minCompositeScore;
+            boolean passedAll = guardEval.status().passed() && breakdown.compositeTotal() >= minCompositeScore;
             if (passedAll) {
                 BacktestTradeResult trade = simulateForwardOutcome(
                         sessionDate, symbol, sectorName, side, barTime, breakdown.compositeTotal(),
@@ -415,9 +415,11 @@ public class BacktestService {
             exitPrice = c.close();
         }
 
-        double pnlPerShare = side == TradeSide.LONG ? (exitPrice - entry) : (entry - exitPrice);
-        double pnlInr = TechnicalIndicatorService.round2(pnlPerShare * qty);
-        double rRealized = riskPerShare > 0 ? TechnicalIndicatorService.round2(pnlPerShare / riskPerShare) : 0.0;
+        double roundTripCostPct = Math.max(0.0, funnelProperties.getBacktestRoundTripCostPct());
+        double netPnl = computeNetPnl(side, entry, exitPrice, qty, roundTripCostPct);
+        double pnlInr = TechnicalIndicatorService.round2(netPnl);
+        double initialRiskInr = riskPerShare * qty;
+        double rRealized = initialRiskInr > 0 ? TechnicalIndicatorService.round2(netPnl / initialRiskInr) : 0.0;
         if (!exited) {
             outcome = pnlInr > 0 ? "TIME_EXIT_WIN" : (pnlInr < 0 ? "TIME_EXIT_LOSS" : "TIME_EXIT_FLAT");
         }
@@ -430,7 +432,7 @@ public class BacktestService {
                 : TechnicalIndicatorService.round2(((entry - worstAdv) / entry) * 100.0);
 
         List<String> reasons = new ArrayList<>(guardrailReasons != null ? guardrailReasons : List.of());
-        if (guardrailsPassed && reasons.isEmpty() && compositeScore <= funnelProperties.getMinCompositeScore()) {
+        if (guardrailsPassed && reasons.isEmpty() && compositeScore < funnelProperties.getMinCompositeScore()) {
             reasons.add("Composite score below threshold");
         }
 
@@ -542,6 +544,12 @@ public class BacktestService {
                 base.side(), base.entry(), base.stopLoss(), base.target(),
                 qty, riskInr, base.riskPerShare(), base.rewardPerShare(), base.rrRatio()
         );
+    }
+
+    static double computeNetPnl(TradeSide side, double entryPrice, double exitPrice, int qty, double roundTripCostPct) {
+        double grossPnl = (side == TradeSide.LONG ? (exitPrice - entryPrice) : (entryPrice - exitPrice)) * qty;
+        double frictionCost = ((entryPrice + exitPrice) / 2.0) * qty * (Math.max(0.0, roundTripCostPct) / 100.0);
+        return grossPnl - frictionCost;
     }
 
     private CatalystMatch matchCatalyst(
