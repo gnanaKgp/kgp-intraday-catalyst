@@ -158,7 +158,19 @@ public class DhanInstrumentService {
         if (companyName == null || companyName.isBlank()) return "";
         ensureLoadedLazily();
         String norm = normalizeCompany(companyName);
-        return companyToSymbol.getOrDefault(norm, "");
+        String exact = companyToSymbol.get(norm);
+        if (exact != null) {
+            return exact;
+        }
+        if (norm.length() >= 5) {
+            for (Map.Entry<String, String> entry : companyToSymbol.entrySet()) {
+                String key = entry.getKey();
+                if (key.startsWith(norm) || (key.length() >= 5 && norm.startsWith(key))) {
+                    return entry.getValue();
+                }
+            }
+        }
+        return "";
     }
 
     public int getNifty500Count() {

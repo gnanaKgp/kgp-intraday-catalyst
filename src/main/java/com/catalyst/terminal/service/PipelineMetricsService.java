@@ -34,6 +34,7 @@ public class PipelineMetricsService {
     private final AtomicLong firewallDropped = new AtomicLong(0);
     private final AtomicLong aiEvaluated = new AtomicLong(0);
     private final AtomicLong alertsSent = new AtomicLong(0);
+    private final AtomicLong filingsDeduplicated = new AtomicLong(0);
     private final AtomicReference<String> lastPollTime = new AtomicReference<>("Never");
     private final AtomicReference<String> lastPollStatus = new AtomicReference<>("IDLE");
 
@@ -69,6 +70,8 @@ public class PipelineMetricsService {
     public void incrementFirewallDropped() { firewallDropped.incrementAndGet(); }
     public void incrementAiEvaluated() { aiEvaluated.incrementAndGet(); }
     public void incrementAlertsSent() { alertsSent.incrementAndGet(); }
+    public void incrementFilingsDeduplicated() { filingsDeduplicated.incrementAndGet(); }
+    public long getFilingsDeduplicated() { return filingsDeduplicated.get(); }
 
     public List<PipelineEvent> getRecentEvents(int limit) {
         List<PipelineEvent> list = new ArrayList<>();

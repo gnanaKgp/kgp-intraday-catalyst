@@ -40,6 +40,7 @@ class CatalystEvaluatorServiceTest {
     private MarketDataGateway marketDataGateway;
     private NseFeedGateway feedGw;
     private TelegramAlertService tg;
+    private PipelineMetricsService metricsService;
     private CatalystEvaluatorService evaluatorService;
 
     @BeforeEach
@@ -66,13 +67,13 @@ class CatalystEvaluatorServiceTest {
         var firewall = new CatalystFirewall();
 
         llmGateway = Mockito.mock(LlmGateway.class);
-        var metrics = new PipelineMetricsService(filingRepository, props);
+        metricsService = new PipelineMetricsService(filingRepository, props);
         var sse = new SseBroadcastService();
         tg = Mockito.mock(TelegramAlertService.class);
 
         evaluatorService = new CatalystEvaluatorService(
                 mapper, marketEnrichment, pdfExtractor, firewall, llmGateway,
-                filingRepository, watchlistRepository, metrics, sse, tg
+                filingRepository, watchlistRepository, metricsService, sse, tg
         );
     }
 
@@ -257,6 +258,38 @@ class CatalystEvaluatorServiceTest {
         assertEquals(39, saved.catalystScore());
         assertEquals(SignalTier.NOISE, saved.tier());
         assertFalse(saved.isActionableIntraday());
+    }
+
+    @Test
+    void deduplicatesSameDayNonOrderWinRegulatoryFilingsBySymbolAndCategory() {
+        when(marketDataGateway.fetchSnapshot("GPIL")).thenReturn(
+                new MarketSnapshot("GPIL", 950.0, 1.5, 12000.0, "DHAN", Instant.now())
+        );
+        when(llmGateway.evaluateFiling(eq("GPIL"), anyString(), anyString(), any())).thenReturn(
+                new GeminiCatalystResult(
+                        "GPIL", Direction.BULLISH, 82, FilingCategory.REGULATORY,
+                        null, null, true,
+                        "Consent to operate received for steel plant expansion",
+                        "Positive regulatory clearance.", "Execution delay"
+                )
+        );
+
+        CatalystFilingRecord first = evaluatorService.processLiveFiling(
+                "NSE_GPIL_1011", "GPIL", "Godawari Power and Ispat Limited",
+                "Intimation of receipt of Consent to Operate from Pollution Control Board", ""
+        );
+        // Second filing arrives 2 hours later with completely different wording and no orderValueCr
+        CatalystFilingRecord second = evaluatorService.processLiveFiling(
+                "BSE_GPIL_1219", "GPIL", "Godawari Power and Ispat Limited",
+                "Update on statutory environmental clearance for captive power unit", ""
+        );
+
+        assertNotNull(first);
+        assertNotNull(second);
+        assertEquals(first.id(), second.id());
+        assertEquals(1L, filingRepository.countAll(), "Same-day non-order-win category duplicate must not insert a 2nd row");
+        verify(tg, times(1)).notifyIfEligible(any());
+        assertEquals(1L, metricsService.getFilingsDeduplicated());
     }
 
     private static byte[] createSamplePdfBytes(String text) throws Exception {

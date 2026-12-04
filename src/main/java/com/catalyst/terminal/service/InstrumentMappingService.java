@@ -11,6 +11,7 @@ import org.springframework.stereotype.Service;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -18,6 +19,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class InstrumentMappingService {
 
     private static final Logger log = LoggerFactory.getLogger(InstrumentMappingService.class);
+    private static final Set<String> SYMBOL_STOPLIST = Set.of(
+            "REG", "LODR", "SEBI", "BSE", "NSE", "INTIMATION", "UPDATE",
+            "PRESS", "RELEASE", "OUTCOME", "NOTICE", "AGM", "EGM",
+            "CORP", "LTD", "LIMITED", "INDIA"
+    );
 
     private final InstrumentMasterGateway gateway;
     private DhanInstrumentService dhanInstrumentService;
@@ -94,11 +100,11 @@ public class InstrumentMappingService {
 
     public String resolveSymbol(String explicitSymbol, String companyName) {
         ensureLoadedLazily();
-        if (explicitSymbol != null && !explicitSymbol.isBlank()) {
-            String clean = explicitSymbol.trim().toUpperCase(Locale.ROOT);
-            if (isKnownExactSymbol(clean)) {
-                return clean;
-            }
+        String cleanExplicit = explicitSymbol != null ? explicitSymbol.trim().toUpperCase(Locale.ROOT) : "";
+        boolean explicitRejected = cleanExplicit.isBlank() || SYMBOL_STOPLIST.contains(cleanExplicit);
+
+        if (!explicitRejected && isKnownExactSymbol(cleanExplicit)) {
+            return cleanExplicit;
         }
         if (companyName != null && !companyName.isBlank()) {
             if (dhanInstrumentService != null) {
@@ -115,20 +121,26 @@ public class InstrumentMappingService {
             if (companyToSymbolMap.containsKey(stripped)) {
                 return companyToSymbolMap.get(stripped);
             }
+            if (stripped.length() >= 5) {
+                for (Map.Entry<String, String> entry : companyToSymbolMap.entrySet()) {
+                    String normKey = normalizeCompanyName(entry.getKey());
+                    if (normKey.equals(stripped) || normKey.startsWith(stripped) || stripped.startsWith(normKey)) {
+                        return entry.getValue();
+                    }
+                }
+            }
             String firstToken = upper.split("\\s+")[0].replaceAll("[^A-Z0-9&-]", "");
-            if (isKnownExactSymbol(firstToken)) {
+            if (!SYMBOL_STOPLIST.contains(firstToken) && isKnownExactSymbol(firstToken)) {
                 return firstToken;
             }
-            if (explicitSymbol != null && !explicitSymbol.isBlank()) {
-                return explicitSymbol.trim().toUpperCase(Locale.ROOT);
+            if (!explicitRejected) {
+                return cleanExplicit;
             }
-            if (!firstToken.isBlank()) {
+            if (!firstToken.isBlank() && !SYMBOL_STOPLIST.contains(firstToken)) {
                 return firstToken;
             }
         }
-        return explicitSymbol != null && !explicitSymbol.isBlank()
-                ? explicitSymbol.trim().toUpperCase(Locale.ROOT)
-                : "UNKNOWN";
+        return !explicitRejected ? cleanExplicit : "UNKNOWN";
     }
 
     private boolean isKnownExactSymbol(String cleanSymbol) {

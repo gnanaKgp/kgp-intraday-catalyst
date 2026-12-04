@@ -84,15 +84,19 @@ public class FunnelSetupRepository {
             Optional<PreservedTrigger> existingOpt = findPreservedTrigger(sessionDate, s.symbol());
             if (existingOpt.isPresent()) {
                 PreservedTrigger existing = existingOpt.get();
-                boolean hasTrigger = existing.triggerPrice() != null && existing.triggerPrice() > 0;
-                double triggerPrice = hasTrigger ? existing.triggerPrice() : s.triggerPrice();
-                LocalDateTime triggerTime = hasTrigger && existing.triggerTimeIst() != null
+                boolean newGuardrailsPassed = s.guardrails() != null && s.guardrails().passed();
+                boolean shouldRelock = !existing.guardrailsPassed() && newGuardrailsPassed;
+                boolean preserveExisting = existing.triggerPrice() != null && existing.triggerPrice() > 0 && !shouldRelock;
+
+                double triggerPrice = preserveExisting ? existing.triggerPrice() : s.triggerPrice();
+                LocalDateTime triggerTime = preserveExisting && existing.triggerTimeIst() != null
                         ? existing.triggerTimeIst()
                         : s.triggerTimeIst();
-                Double entry = hasTrigger ? triggerPrice : (p != null ? p.entry() : null);
-                Double sl = hasTrigger && existing.stopLoss() != null ? existing.stopLoss() : (p != null ? p.stopLoss() : null);
-                Double target = hasTrigger && existing.targetPrice() != null ? existing.targetPrice() : (p != null ? p.target() : null);
-                Integer qty = hasTrigger && existing.quantity() != null ? existing.quantity() : (p != null ? p.quantity() : null);
+                Double entry = preserveExisting ? triggerPrice : (p != null ? p.entry() : null);
+                Double sl = preserveExisting && existing.stopLoss() != null ? existing.stopLoss() : (p != null ? p.stopLoss() : null);
+                Double target = preserveExisting && existing.targetPrice() != null ? existing.targetPrice() : (p != null ? p.target() : null);
+                Integer qty = preserveExisting && existing.quantity() != null ? existing.quantity() : (p != null ? p.quantity() : null);
+                Double rrRatio = preserveExisting && existing.rrRatio() != null ? existing.rrRatio() : (p != null ? p.rrRatio() : null);
 
                 jdbcTemplate.update("""
                     UPDATE funnel_setups SET
@@ -116,8 +120,8 @@ public class FunnelSetupRepository {
                         sl,
                         target,
                         qty,
-                        p != null ? p.rrRatio() : null,
-                        s.guardrails() != null && s.guardrails().passed(),
+                        rrRatio,
+                        newGuardrailsPassed,
                         trunc(reasons, 1024),
                         trunc(s.whyMoving(), 512),
                         trunc(s.technicalTrigger(), 512),
@@ -165,7 +169,7 @@ public class FunnelSetupRepository {
 
     public Optional<PreservedTrigger> findPreservedTrigger(LocalDate sessionDate, String symbol) {
         List<PreservedTrigger> rows = jdbcTemplate.query("""
-            SELECT id, trigger_price, trigger_time_ist, stop_loss, target_price, quantity
+            SELECT id, trigger_price, trigger_time_ist, stop_loss, target_price, quantity, rr_ratio, guardrails_passed
             FROM funnel_setups
             WHERE session_date = ? AND symbol = ?
             ORDER BY id ASC
@@ -180,13 +184,17 @@ public class FunnelSetupRepository {
             Double tgt = rs.wasNull() ? null : tgtVal;
             int q = rs.getInt("quantity");
             Integer qty = rs.wasNull() ? null : q;
+            double rrVal = rs.getDouble("rr_ratio");
+            Double rr = rs.wasNull() ? null : rrVal;
             return new PreservedTrigger(
                     rs.getLong("id"),
                     triggerPrice,
                     ts != null ? ts.toLocalDateTime() : null,
                     sl,
                     tgt,
-                    qty
+                    qty,
+                    rr,
+                    rs.getBoolean("guardrails_passed")
             );
         }, java.sql.Date.valueOf(sessionDate), symbol);
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
@@ -198,7 +206,9 @@ public class FunnelSetupRepository {
             LocalDateTime triggerTimeIst,
             Double stopLoss,
             Double targetPrice,
-            Integer quantity
+            Integer quantity,
+            Double rrRatio,
+            boolean guardrailsPassed
     ) {}
 
     public List<Map<String, Object>> findRecent(int limit) {

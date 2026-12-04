@@ -14,9 +14,11 @@ import org.springframework.stereotype.Service;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.EnumSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicReference;
@@ -28,6 +30,12 @@ public class CatalystEvaluatorService {
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     private static final int LIVE_PDF_MAX_PAGES = 3;
     private static final int LIVE_PDF_MAX_CHARS = 6000;
+    private static final Set<FilingCategory> SAME_DAY_CATEGORY_DEDUP = EnumSet.of(
+            FilingCategory.REGULATORY,
+            FilingCategory.JOINT_VENTURE,
+            FilingCategory.CORPORATE_ACTION,
+            FilingCategory.EARNINGS
+    );
 
     private final InstrumentMappingService instrumentMapper;
     private final MarketEnrichmentService marketEnrichment;
@@ -159,6 +167,7 @@ public class CatalystEvaluatorService {
         String headlineKey = buildHeadlineDedupKey(symbol, headline);
         if (!headlineKey.isBlank() && dailyDedupMap.containsKey(headlineKey)) {
             log.info("Skipped same-day duplicate headline for {} ({})", symbol, filingUid);
+            metricsService.incrementFilingsDeduplicated();
             return dailyDedupMap.get(headlineKey);
         }
 
@@ -195,7 +204,16 @@ public class CatalystEvaluatorService {
         if (!orderKey.isBlank() && dailyDedupMap.containsKey(orderKey)) {
             log.info("Deduplicated same-day {} filing for {} (key={}) — skipping duplicate save & Telegram alert.",
                     validated.category(), validated.symbol(), orderKey);
+            metricsService.incrementFilingsDeduplicated();
             return dailyDedupMap.get(orderKey);
+        }
+
+        String categoryKey = buildCategoryDedupKey(validated.symbol(), validated.category(), validated.orderValueCr());
+        if (!categoryKey.isBlank() && dailyDedupMap.containsKey(categoryKey)) {
+            log.info("Deduplicated same-day {} filing for {} (key={}) — skipping duplicate save & Telegram alert.",
+                    validated.category(), validated.symbol(), categoryKey);
+            metricsService.incrementFilingsDeduplicated();
+            return dailyDedupMap.get(categoryKey);
         }
 
         CatalystFilingRecord saved = filingRepository.save(validated);
@@ -204,6 +222,9 @@ public class CatalystEvaluatorService {
         }
         if (!orderKey.isBlank()) {
             dailyDedupMap.putIfAbsent(orderKey, saved);
+        }
+        if (!categoryKey.isBlank()) {
+            dailyDedupMap.putIfAbsent(categoryKey, saved);
         }
         sseBroadcast.broadcastFiling(saved);
         if (eventPublisher != null) {
@@ -237,6 +258,15 @@ public class CatalystEvaluatorService {
             return "";
         }
         return symbol.trim().toUpperCase(Locale.ROOT) + ":" + category.name() + ":" + Math.round(orderValueCr);
+    }
+
+    static String buildCategoryDedupKey(String symbol, FilingCategory category, Double orderValueCr) {
+        if (symbol == null || symbol.isBlank() || category == null
+                || !SAME_DAY_CATEGORY_DEDUP.contains(category)
+                || (orderValueCr != null && orderValueCr > 0)) {
+            return "";
+        }
+        return symbol.trim().toUpperCase(Locale.ROOT) + ":" + category.name();
     }
 
     static String buildHeadlineDedupKey(String symbol, String headline) {

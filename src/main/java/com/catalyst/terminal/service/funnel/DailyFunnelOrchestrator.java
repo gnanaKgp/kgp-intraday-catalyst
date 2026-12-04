@@ -448,7 +448,10 @@ public class DailyFunnelOrchestrator {
             String trigger = buildTechnicalTrigger(side, ltp, vwap, orh, orl, rvol);
 
             LocalDateTime evalNowIst = LocalDateTime.now(IST);
-            TriggerSnapshot lockedTrigger = resolveOrLockTrigger(today, cand.symbol(), side, ltp, guardEval.executionPlan(), evalNowIst);
+            boolean guardrailsPassed = guardEval.status().passed();
+            TriggerSnapshot lockedTrigger = resolveOrLockTrigger(
+                    today, cand.symbol(), side, ltp, guardEval.executionPlan(), guardrailsPassed, evalNowIst
+            );
             double triggerPrice = lockedTrigger != null ? lockedTrigger.triggerPrice() : TechnicalIndicatorService.round2(ltp);
             LocalDateTime triggerTimeIst = lockedTrigger != null ? lockedTrigger.triggerTimeIst() : null;
             ExecutionPlan finalPlan = buildLockedExecutionPlan(guardEval.executionPlan(), lockedTrigger);
@@ -640,12 +643,13 @@ public class DailyFunnelOrchestrator {
         }
     }
 
-    private TriggerSnapshot resolveOrLockTrigger(
+    TriggerSnapshot resolveOrLockTrigger(
             LocalDate sessionDate,
             String symbol,
             TradeSide side,
             double ltp,
             ExecutionPlan plan,
+            boolean guardrailsPassed,
             LocalDateTime nowIst
     ) {
         if (side == null || side == TradeSide.NONE || ltp <= 0) {
@@ -654,34 +658,41 @@ public class DailyFunnelOrchestrator {
         String key = sessionDate + "_" + symbol;
         TriggerSnapshot existing = firstTriggers.get(key);
         if (existing != null && existing.triggerPrice() > 0) {
-            return existing;
-        }
-        if (funnelSetupRepository != null) {
+            if (existing.guardrailsPassed() || !guardrailsPassed) {
+                return existing;
+            }
+            // Transitioned from FILTERED -> GUARDRAILED: fall through to re-lock with the qualifying plan.
+        } else if (funnelSetupRepository != null) {
             var dbExisting = funnelSetupRepository.findPreservedTrigger(sessionDate, symbol);
             if (dbExisting.isPresent() && dbExisting.get().triggerPrice() != null && dbExisting.get().triggerPrice() > 0) {
                 var p = dbExisting.get();
-                TriggerSnapshot restored = new TriggerSnapshot(
-                        p.triggerPrice(),
-                        p.triggerTimeIst() != null ? p.triggerTimeIst() : nowIst,
-                        p.stopLoss() != null ? p.stopLoss() : (plan != null ? plan.stopLoss() : 0.0),
-                        p.targetPrice() != null ? p.targetPrice() : (plan != null ? plan.target() : 0.0),
-                        p.quantity() != null ? p.quantity() : (plan != null ? plan.quantity() : 0)
-                );
-                firstTriggers.put(key, restored);
-                return restored;
+                if (p.guardrailsPassed() || !guardrailsPassed) {
+                    TriggerSnapshot restored = new TriggerSnapshot(
+                            p.triggerPrice(),
+                            p.triggerTimeIst() != null ? p.triggerTimeIst() : nowIst,
+                            p.stopLoss() != null ? p.stopLoss() : (plan != null ? plan.stopLoss() : 0.0),
+                            p.targetPrice() != null ? p.targetPrice() : (plan != null ? plan.target() : 0.0),
+                            p.quantity() != null ? p.quantity() : (plan != null ? plan.quantity() : 0),
+                            p.guardrailsPassed()
+                    );
+                    firstTriggers.put(key, restored);
+                    return restored;
+                }
+                // DB row was FILTERED and now transitioned to GUARDRAILED: fall through to re-lock.
             }
         }
         LocalTime t = nowIst.toLocalTime();
         boolean marketWindow = !t.isBefore(LocalTime.of(9, 30)) && !t.isAfter(LocalTime.of(15, 15));
         if (!marketWindow) {
-            return null;
+            return existing;
         }
         TriggerSnapshot created = new TriggerSnapshot(
                 TechnicalIndicatorService.round2(ltp),
                 nowIst,
                 plan != null ? plan.stopLoss() : 0.0,
                 plan != null ? plan.target() : 0.0,
-                plan != null ? plan.quantity() : 0
+                plan != null ? plan.quantity() : 0,
+                guardrailsPassed
         );
         firstTriggers.put(key, created);
         return created;
@@ -721,12 +732,13 @@ public class DailyFunnelOrchestrator {
         return lowerCircuitLimit > 0 ? ((ltp - lowerCircuitLimit) / ltp) * 100.0 : null;
     }
 
-    private record TriggerSnapshot(
+    record TriggerSnapshot(
             double triggerPrice,
             LocalDateTime triggerTimeIst,
             double stopLoss,
             double targetPrice,
-            int quantity
+            int quantity,
+            boolean guardrailsPassed
     ) {}
 
     private record FunnelCandidate(
