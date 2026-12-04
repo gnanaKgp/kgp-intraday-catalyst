@@ -4,6 +4,8 @@ import com.catalyst.terminal.model.funnel.ScoreBreakdown;
 import com.catalyst.terminal.model.funnel.TradeSide;
 import org.springframework.stereotype.Service;
 
+import java.time.LocalTime;
+
 /**
  * Computes the 5-factor Composite "Profit Probability" Score (0–100):
  * Total = 0.25*Catalyst + 0.25*RVOL + 0.25*Structure + 0.15*RS + 0.10*Liquidity - ATR_Penalty.
@@ -118,6 +120,78 @@ public class CompositeScorerService {
         else spreadPts = 5.0;
 
         return Math.min(100.0, turnoverPts + spreadPts);
+    }
+
+    /**
+     * V2 Composite Score tuned for VWAP reclaims with +1.0% room-to-run:
+     * 35% Room-to-Run Structure (inside OR) + 25% RVOL Sweet-Spot (1.5x-2.2x)
+     * + 25% ATR% Capacity + 15% Morning Freshness - ATR Exhaustion Penalty.
+     */
+    public double calculateV2CompositeScore(
+            boolean isLong,
+            double entryPrice,
+            double orh,
+            double orl,
+            double rvol,
+            double atr14,
+            double atrMultiple,
+            LocalTime signalTimeIst
+    ) {
+        if (entryPrice <= 0 || signalTimeIst == null) {
+            return 0.0;
+        }
+        // 1. Room-to-Run Structure (35%): reward VWAP reclaim INSIDE Opening Range
+        boolean beyondOr = isLong ? (entryPrice >= orh) : (entryPrice <= orl);
+        double structureScore = beyondOr ? 20.0 : 100.0;
+
+        // 2. RVOL Sweet-Spot (25%): peak at 1.5x–2.2x, penalize climax spikes > 3.0x
+        double rvolScore;
+        if (rvol >= 1.5 && rvol <= 2.2) {
+            rvolScore = 100.0;
+        } else if (rvol > 2.2 && rvol <= 3.0) {
+            rvolScore = 75.0;
+        } else if (rvol > 3.0) {
+            rvolScore = 45.0;
+        } else {
+            rvolScore = 30.0;
+        }
+
+        // 3. ATR% Capacity (25%): ensure stock has daily range to travel +1.0%
+        double atrPct = (atr14 / entryPrice) * 100.0;
+        double atrScore;
+        if (atrPct >= 3.5) {
+            atrScore = 100.0;
+        } else if (atrPct >= 3.0) {
+            atrScore = 85.0;
+        } else if (atrPct >= 2.5) {
+            atrScore = 60.0;
+        } else {
+            atrScore = 35.0;
+        }
+
+        // 4. Timing / Freshness (15%): favor 09:30–09:45 IST
+        int mins = signalTimeIst.getHour() * 60 + signalTimeIst.getMinute();
+        double timeScore;
+        if (mins <= 580) {        // <= 09:40 IST
+            timeScore = 100.0;
+        } else if (mins <= 585) { // <= 09:45 IST
+            timeScore = 85.0;
+        } else if (mins <= 600) { // <= 10:00 IST
+            timeScore = 50.0;
+        } else {
+            timeScore = 0.0;
+        }
+
+        // 5. ATR Exhaustion Penalty
+        double atrPenalty = (atrMultiple > 2.5) ? 45.0 : (atrMultiple > 2.0 ? 10.0 : 0.0);
+
+        double total = 0.35 * structureScore
+                + 0.25 * rvolScore
+                + 0.25 * atrScore
+                + 0.15 * timeScore
+                - atrPenalty;
+
+        return round2(Math.max(0.0, Math.min(100.0, total)));
     }
 
     private static double round2(double v) {

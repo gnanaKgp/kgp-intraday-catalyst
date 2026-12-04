@@ -1,0 +1,430 @@
+package com.catalyst.terminal.service.quant;
+
+import com.catalyst.terminal.config.FunnelProperties;
+import com.catalyst.terminal.config.FunnelProperties.ChampionConfig;
+import com.catalyst.terminal.config.FunnelProperties.EntryOrderType;
+import com.catalyst.terminal.model.funnel.BacktestTradeResult;
+import com.catalyst.terminal.model.funnel.Candle;
+import com.catalyst.terminal.model.funnel.TradeSide;
+import com.catalyst.terminal.service.cost.NseChargeCalculator;
+import com.catalyst.terminal.service.cost.NseChargeCalculator.ChargeBreakdown;
+import com.catalyst.terminal.service.cost.NseChargeCalculator.ChargeRequest;
+import com.catalyst.terminal.service.cost.NseChargeCalculator.Exchange;
+import com.catalyst.terminal.service.cost.NseChargeCalculator.ProductType;
+import com.catalyst.terminal.service.funnel.CompositeScorerService;
+import com.catalyst.terminal.service.funnel.TechnicalIndicatorService;
+import com.catalyst.terminal.service.quant.TargetFirstProbabilityService.TrainedModel;
+import org.springframework.stereotype.Service;
+
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+
+/**
+ * Rolling 6-Month Train / 2-Month OOS Walk-Forward Validator with Champion Strategy Defaults
+ * and Passive Limit-Order vs Market Entry Simulation.
+ */
+@Service
+public class RollingWalkForwardService {
+
+    private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm");
+
+    public enum FillStatus { FILLED, LIMIT_EXPIRED }
+
+    @FunctionalInterface
+    public interface SessionBarsProvider {
+        List<Candle> getSessionBars(String symbol, LocalDate sessionDate);
+    }
+
+    public record WfaWindowSplit(int windowId, LocalDate trainStart, LocalDate trainEnd, LocalDate testStart, LocalDate testEnd) {}
+
+    public record OosTradeRecord(
+            int windowId,
+            LocalDate sessionDate,
+            String symbol,
+            TradeSide side,
+            String signalTimeIst,
+            double v2Score,
+            double probTargetFirst,
+            FillStatus fillStatus,
+            EntryOrderType entryOrderType,
+            double entryPrice,
+            double stopLoss,
+            double targetPrice,
+            int quantity,
+            String exitTimeIst,
+            double exitPrice,
+            String outcome,
+            double netPnlInr,
+            double realizedR,
+            double atrPct
+    ) {}
+
+    public record BenchmarkMetrics(
+            EntryOrderType orderType,
+            double slippageBpsPerSide,
+            int attemptedSignals,
+            int filledTrades,
+            double fillRatePct,
+            int targetHits,
+            double targetHitPct,
+            int wins,
+            int losses,
+            double winRatePct,
+            double profitFactor,
+            double avgR,
+            double netPnlInr,
+            double maxDrawdownPct,
+            int positiveWindows,
+            int totalWindows
+    ) {}
+
+    public record WfaBenchmarkReport(
+            List<WfaWindowSplit> splits,
+            List<OosTradeRecord> stitchedOosTrades,
+            List<BenchmarkMetrics> comparisonTable
+    ) {}
+
+    private final FunnelProperties properties;
+    private final CompositeScorerService scorerService;
+    private final TargetFirstProbabilityService probabilityService;
+    private final NseChargeCalculator chargeCalculator;
+
+    public RollingWalkForwardService(
+            FunnelProperties properties,
+            CompositeScorerService scorerService,
+            TargetFirstProbabilityService probabilityService,
+            NseChargeCalculator chargeCalculator
+    ) {
+        this.properties = properties;
+        this.scorerService = scorerService;
+        this.probabilityService = probabilityService;
+        this.chargeCalculator = chargeCalculator;
+    }
+
+    /**
+     * Generates strictly non-overlapping 2-month OOS windows preceded by 6-month training windows.
+     */
+    public List<WfaWindowSplit> buildRollingSplits(LocalDate start, LocalDate end, int trainMonths, int testMonths) {
+        List<WfaWindowSplit> splits = new ArrayList<>();
+        LocalDate cursor = start;
+        int id = 1;
+        while (true) {
+            LocalDate trainStart = cursor;
+            LocalDate trainEnd = trainStart.plusMonths(trainMonths).minusDays(1);
+            LocalDate testStart = trainEnd.plusDays(1);
+            if (testStart.isAfter(end)) break;
+            LocalDate testEnd = testStart.plusMonths(testMonths).minusDays(1);
+            if (testEnd.isAfter(end)) testEnd = end;
+            splits.add(new WfaWindowSplit(id++, trainStart, trainEnd, testStart, testEnd));
+            cursor = cursor.plusMonths(testMonths);
+        }
+        return splits;
+    }
+
+    public WfaBenchmarkReport runChampionWalkForward(
+            List<BacktestTradeResult> allCandidates,
+            LocalDate startDate,
+            LocalDate endDate,
+            SessionBarsProvider barsProvider
+    ) {
+        ChampionConfig cfg = properties.getChampion();
+        List<WfaWindowSplit> splits = buildRollingSplits(startDate, endDate, cfg.getTrainMonths(), cfg.getTestMonths());
+
+        List<OosTradeRecord> stitchedDefault = evaluateAllWindows(
+                allCandidates, splits, cfg, cfg.getEntryOrderType(), cfg.getSlippageBpsPerSide(), barsProvider);
+
+        List<BenchmarkMetrics> table = new ArrayList<>();
+        for (EntryOrderType mode : List.of(EntryOrderType.MARKET, EntryOrderType.PASSIVE_LIMIT)) {
+            for (double bps : new double[]{5.0, 10.0, 15.0}) {
+                List<OosTradeRecord> trades = evaluateAllWindows(allCandidates, splits, cfg, mode, bps, barsProvider);
+                table.add(computeMetrics(mode, bps, splits.size(), trades, properties.getCapitalInr()));
+            }
+        }
+
+        return new WfaBenchmarkReport(splits, stitchedDefault, table);
+    }
+
+    public List<OosTradeRecord> evaluateAllWindows(
+            List<BacktestTradeResult> allCandidates,
+            List<WfaWindowSplit> splits,
+            ChampionConfig cfg,
+            EntryOrderType orderType,
+            double slippageBpsPerSide,
+            SessionBarsProvider barsProvider
+    ) {
+        LocalTime entryStart = LocalTime.parse(cfg.getEntryStartIst(), TIME_FMT);
+        LocalTime entryEnd = LocalTime.parse(cfg.getEntryEndIst(), TIME_FMT);
+        LocalTime cutoff = LocalTime.parse(cfg.getCutoffIst(), TIME_FMT);
+        Set<String> allowedSides = new HashSet<>();
+        if (cfg.getAllowedSides() != null) {
+            for (String s : cfg.getAllowedSides()) {
+                if (s != null && !s.isBlank()) allowedSides.add(s.trim().toUpperCase(Locale.ROOT));
+            }
+        }
+
+        List<OosTradeRecord> stitched = new ArrayList<>();
+        for (WfaWindowSplit split : splits) {
+            // Strictly prior training slice [trainStart, trainEnd]
+            List<BacktestTradeResult> trainSlice = allCandidates.stream()
+                    .filter(t -> !t.sessionDate().isBefore(split.trainStart()) && !t.sessionDate().isAfter(split.trainEnd()))
+                    .toList();
+            if (trainSlice.size() < 20) continue;
+
+            TrainedModel frozenModel = probabilityService.train(trainSlice);
+
+            // Group OOS candidates by sessionDate inside [testStart, testEnd]
+            Map<LocalDate, List<OosCandidate>> byDate = new TreeMap<>();
+            for (BacktestTradeResult c : allCandidates) {
+                LocalDate d = c.sessionDate();
+                if (d.isBefore(split.testStart()) || d.isAfter(split.testEnd())) continue;
+                if (c.side() == null || !allowedSides.contains(c.side().name())) continue;
+
+                LocalTime sigTime = parseTime(c.signalTimeIst());
+                if (sigTime == null || sigTime.isBefore(entryStart) || sigTime.isAfter(entryEnd)) continue;
+
+                double v2 = scorerService.calculateV2CompositeScore(
+                        c.side() == TradeSide.LONG, c.entryPrice(), c.orh(), c.orl(),
+                        c.rvol(), c.atr14(), c.atrMultiple(), sigTime);
+                if (v2 < cfg.getMinV2Score()) continue;
+
+                double prob = frozenModel.predictProbability(probabilityService.extractFeatures(c));
+                if (prob <= cfg.getMinProbTargetFirst()) continue;
+
+                double atrPct = c.entryPrice() > 0 ? (c.atr14() / c.entryPrice()) * 100.0 : 0.0;
+                byDate.computeIfAbsent(d, k -> new ArrayList<>()).add(new OosCandidate(c, v2, prob, atrPct));
+            }
+
+            // Pick max 1 trade/day: highest V2Score, tie-break by highest ATR%
+            for (Map.Entry<LocalDate, List<OosCandidate>> e : byDate.entrySet()) {
+                e.getValue().sort(Comparator.comparingDouble(OosCandidate::v2Score).reversed()
+                        .thenComparing(Comparator.comparingDouble(OosCandidate::atrPct).reversed()));
+                OosCandidate best = e.getValue().get(0);
+                stitched.add(simulateTrade(split.windowId(), best, cfg, orderType, slippageBpsPerSide, cutoff, barsProvider));
+            }
+        }
+        return stitched;
+    }
+
+    OosTradeRecord simulateTrade(
+            int windowId,
+            OosCandidate cand,
+            ChampionConfig cfg,
+            EntryOrderType orderType,
+            double slippageBpsPerSide,
+            LocalTime cutoff,
+            SessionBarsProvider barsProvider
+    ) {
+        BacktestTradeResult base = cand.trade();
+        double entry = TechnicalIndicatorService.round2(base.entryPrice());
+        double slPct = cfg.getStopLossPct() / 100.0;
+        double tpPct = cfg.getTargetPct() / 100.0;
+        double sl = TechnicalIndicatorService.round2(base.side() == TradeSide.LONG ? entry * (1.0 - slPct) : entry * (1.0 + slPct));
+        double tp = TechnicalIndicatorService.round2(base.side() == TradeSide.LONG ? entry * (1.0 + tpPct) : entry * (1.0 - tpPct));
+
+        double riskPerShare = Math.abs(entry - sl);
+        double capital = properties.getCapitalInr();
+        double riskBudget = capital * (properties.getRiskPerTradePct() / 100.0);
+        int qty = riskPerShare > 0 ? Math.max(1, (int) Math.floor(riskBudget / riskPerShare)) : Math.max(1, base.quantity());
+        int max5x = entry > 0 ? Math.max(1, (int) Math.floor((capital * 5.0) / entry)) : qty;
+        qty = Math.min(qty, max5x);
+
+        List<Candle> bars = barsProvider != null ? barsProvider.getSessionBars(base.symbol(), base.sessionDate()) : List.of();
+        LocalTime sigTime = parseTime(base.signalTimeIst());
+
+        if (orderType == EntryOrderType.PASSIVE_LIMIT) {
+            if (bars == null || bars.isEmpty() || sigTime == null) {
+                return expiredRecord(windowId, cand, orderType, entry, sl, tp, qty);
+            }
+            int nextIdx = findNextBarIndex(bars, sigTime);
+            if (nextIdx < 0 || nextIdx >= bars.size()) {
+                return expiredRecord(windowId, cand, orderType, entry, sl, tp, qty);
+            }
+            Candle nextBar = bars.get(nextIdx);
+            boolean filled = base.side() == TradeSide.SHORT
+                    ? nextBar.high() >= entry
+                    : nextBar.low() <= entry;
+            if (!filled) {
+                return expiredRecord(windowId, cand, orderType, entry, sl, tp, qty);
+            }
+            // Filled at limitPrice (0 entry slippage); simulate exit from bars after nextBar
+            return simulateExitFromBars(windowId, cand, orderType, entry, sl, tp, qty,
+                    bars, nextIdx + 1, cutoff, slippageBpsPerSide, true);
+        }
+
+        // MARKET mode: simulate from signal bar + 1 (or fallback to recorded outcome if bars unavailable)
+        if (bars != null && !bars.isEmpty() && sigTime != null) {
+            int nextIdx = findNextBarIndex(bars, sigTime);
+            if (nextIdx >= 0) {
+                return simulateExitFromBars(windowId, cand, orderType, entry, sl, tp, qty,
+                        bars, nextIdx, cutoff, slippageBpsPerSide, false);
+            }
+        }
+        double netPnl = computeNetPnl(base.symbol(), base.side(), entry, base.exitPrice(), qty, slippageBpsPerSide * 2.0, capital);
+        double realR = riskBudget > 0 ? TechnicalIndicatorService.round2(netPnl / riskBudget) : 0.0;
+        return new OosTradeRecord(windowId, base.sessionDate(), base.symbol(), base.side(), base.signalTimeIst(),
+                TechnicalIndicatorService.round2(cand.v2Score()), round4(cand.prob()), FillStatus.FILLED, orderType,
+                entry, sl, tp, qty, base.exitTimeIst(), base.exitPrice(), base.outcome(),
+                TechnicalIndicatorService.round2(netPnl), realR, TechnicalIndicatorService.round2(cand.atrPct()));
+    }
+
+    private OosTradeRecord simulateExitFromBars(
+            int windowId,
+            OosCandidate cand,
+            EntryOrderType orderType,
+            double entry,
+            double sl,
+            double tp,
+            int qty,
+            List<Candle> bars,
+            int startIdx,
+            LocalTime cutoff,
+            double slippageBpsPerSide,
+            boolean passiveEntry
+    ) {
+        BacktestTradeResult base = cand.trade();
+        double exitPrice = entry;
+        String exitTime = base.signalTimeIst();
+        String outcome = "TIME_EXIT";
+
+        for (int i = Math.max(0, startIdx); i < bars.size(); i++) {
+            Candle c = bars.get(i);
+            LocalTime t = Instant.ofEpochSecond(c.timestampEpoch()).atZone(IST).toLocalTime();
+            if (t.isAfter(cutoff)) break;
+
+            if (base.side() == TradeSide.LONG) {
+                // Worst-case same-bar tie-breaker: SL checked before Target
+                if (c.low() <= sl) {
+                    exitPrice = sl; exitTime = t.format(TIME_FMT); outcome = "SL_HIT"; break;
+                }
+                if (c.high() >= tp) {
+                    exitPrice = tp; exitTime = t.format(TIME_FMT); outcome = "TARGET_HIT"; break;
+                }
+            } else {
+                if (c.high() >= sl) {
+                    exitPrice = sl; exitTime = t.format(TIME_FMT); outcome = "SL_HIT"; break;
+                }
+                if (c.low() <= tp) {
+                    exitPrice = tp; exitTime = t.format(TIME_FMT); outcome = "TARGET_HIT"; break;
+                }
+            }
+            exitPrice = c.close();
+            exitTime = t.format(TIME_FMT);
+        }
+
+        double totalSlippageBps = passiveEntry ? slippageBpsPerSide : (slippageBpsPerSide * 2.0);
+        double capital = properties.getCapitalInr();
+        double riskBudget = capital * (properties.getRiskPerTradePct() / 100.0);
+        double netPnl = computeNetPnl(base.symbol(), base.side(), entry, exitPrice, qty, totalSlippageBps, capital);
+        if ("TIME_EXIT".equals(outcome)) {
+            outcome = netPnl > 0 ? "TIME_EXIT_WIN" : (netPnl < 0 ? "TIME_EXIT_LOSS" : "TIME_EXIT_FLAT");
+        }
+        double realR = riskBudget > 0 ? TechnicalIndicatorService.round2(netPnl / riskBudget) : 0.0;
+        return new OosTradeRecord(
+                windowId, base.sessionDate(), base.symbol(), base.side(), base.signalTimeIst(),
+                TechnicalIndicatorService.round2(cand.v2Score()), round4(cand.prob()),
+                FillStatus.FILLED, orderType, entry, sl, tp, qty,
+                exitTime, TechnicalIndicatorService.round2(exitPrice), outcome,
+                TechnicalIndicatorService.round2(netPnl), realR, TechnicalIndicatorService.round2(cand.atrPct())
+        );
+    }
+
+    private double computeNetPnl(String symbol, TradeSide side, double entry, double exit, int qty, double slippageBpsOnNotional, double capital) {
+        double buyPrice = side == TradeSide.LONG ? entry : exit;
+        double sellPrice = side == TradeSide.LONG ? exit : entry;
+        // NseChargeCalculator applies bps to turnover (buy+sell ~= 2x notional), so pass half to match notional bps
+        ChargeBreakdown cb = chargeCalculator.calculate(
+                new ChargeRequest(symbol, qty, BigDecimal.valueOf(buyPrice), qty, BigDecimal.valueOf(sellPrice),
+                        ProductType.MIS, Exchange.NSE, 1, 1, BigDecimal.valueOf(slippageBpsOnNotional / 2.0)),
+                BigDecimal.valueOf(capital), BigDecimal.ZERO
+        );
+        return cb.netRealisedPnl().doubleValue();
+    }
+
+    private static OosTradeRecord expiredRecord(int windowId, OosCandidate cand, EntryOrderType orderType, double entry, double sl, double tp, int qty) {
+        BacktestTradeResult base = cand.trade();
+        return new OosTradeRecord(
+                windowId, base.sessionDate(), base.symbol(), base.side(), base.signalTimeIst(),
+                TechnicalIndicatorService.round2(cand.v2Score()), round4(cand.prob()),
+                FillStatus.LIMIT_EXPIRED, orderType, entry, sl, tp, qty,
+                base.signalTimeIst(), 0.0, "LIMIT_EXPIRED", 0.0, 0.0,
+                TechnicalIndicatorService.round2(cand.atrPct())
+        );
+    }
+
+    public static BenchmarkMetrics computeMetrics(EntryOrderType mode, double bpsPerSide, int totalWindows, List<OosTradeRecord> trades, double capital) {
+        int attempted = trades.size();
+        int filled = 0, targets = 0, wins = 0, losses = 0;
+        double netPnl = 0.0, gp = 0.0, gl = 0.0, sumR = 0.0;
+        double equity = capital, peak = capital, maxDd = 0.0;
+        Map<Integer, Double> windowPnl = new HashMap<>();
+
+        for (OosTradeRecord t : trades) {
+            if (t.fillStatus() != FillStatus.FILLED) continue;
+            filled++;
+            netPnl += t.netPnlInr();
+            sumR += t.realizedR();
+            windowPnl.merge(t.windowId(), t.netPnlInr(), Double::sum);
+            if ("TARGET_HIT".equals(t.outcome())) targets++;
+            if (t.netPnlInr() > 0) { wins++; gp += t.netPnlInr(); }
+            else if (t.netPnlInr() < 0) { losses++; gl += Math.abs(t.netPnlInr()); }
+            equity += t.netPnlInr();
+            peak = Math.max(peak, equity);
+            maxDd = Math.max(maxDd, peak - equity);
+        }
+
+        double fillRate = attempted > 0 ? TechnicalIndicatorService.round2((filled * 100.0) / attempted) : 0.0;
+        double targetPct = filled > 0 ? TechnicalIndicatorService.round2((targets * 100.0) / filled) : 0.0;
+        double winRate = filled > 0 ? TechnicalIndicatorService.round2((wins * 100.0) / filled) : 0.0;
+        double pf = gl > 0 ? TechnicalIndicatorService.round2(gp / gl) : (gp > 0 ? 99.9 : 0.0);
+        double avgR = filled > 0 ? TechnicalIndicatorService.round2(sumR / filled) : 0.0;
+        double maxDdPct = capital > 0 ? TechnicalIndicatorService.round2((maxDd * 100.0) / capital) : 0.0;
+        int posWin = (int) windowPnl.values().stream().filter(v -> v > 0).count();
+
+        return new BenchmarkMetrics(mode, bpsPerSide, attempted, filled, fillRate, targets, targetPct,
+                wins, losses, winRate, pf, avgR, TechnicalIndicatorService.round2(netPnl), maxDdPct, posWin, totalWindows);
+    }
+
+    public void exportOosCsv(Path outPath, List<OosTradeRecord> trades) throws IOException {
+        try (BufferedWriter w = Files.newBufferedWriter(outPath, StandardCharsets.UTF_8)) {
+            w.write('\uFEFF');
+            w.write("WindowId,SessionDate,Symbol,Side,SignalTimeIST,V2Score,ProbTargetFirst,FillStatus,EntryOrderType,EntryPrice,StopLoss,TargetPrice,Quantity,ExitTimeIST,ExitPrice,Outcome,NetPnlINR,RealizedR,AtrPct\n");
+            for (OosTradeRecord t : trades) {
+                w.write(t.windowId() + "," + t.sessionDate() + "," + t.symbol() + "," + t.side() + ","
+                        + t.signalTimeIst() + "," + t.v2Score() + "," + t.probTargetFirst() + ","
+                        + t.fillStatus() + "," + t.entryOrderType() + "," + t.entryPrice() + ","
+                        + t.stopLoss() + "," + t.targetPrice() + "," + t.quantity() + ","
+                        + t.exitTimeIst() + "," + t.exitPrice() + "," + t.outcome() + ","
+                        + t.netPnlInr() + "," + t.realizedR() + "," + t.atrPct() + "\n");
+            }
+        }
+    }
+
+    private static int findNextBarIndex(List<Candle> bars, LocalTime signalTime) {
+        for (int i = 0; i < bars.size(); i++) {
+            LocalTime t = Instant.ofEpochSecond(bars.get(i).timestampEpoch()).atZone(IST).toLocalTime();
+            if (t.isAfter(signalTime)) return i;
+        }
+        return -1;
+    }
+
+    private static LocalTime parseTime(String s) {
+        if (s == null || s.isBlank()) return null;
+        try { return LocalTime.parse(s.trim(), TIME_FMT); } catch (Exception e) { return null; }
+    }
+
+    private static double round4(double v) { return Math.round(v * 10000.0) / 10000.0; }
+
+    record OosCandidate(BacktestTradeResult trade, double v2Score, double prob, double atrPct) {}
+}
+

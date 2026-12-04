@@ -32,10 +32,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Coordinates the 3-Stage Intraday Funnel (8:00 AM to 3:15 PM IST):
+ * Coordinates the 3-Stage Intraday Funnel (8:00 AM to 3:05 PM IST):
  * 1. Catalyst Sweep (NSE + BSE overnight & live filings)
  * 2. Pre-Market Filter (9:07–9:14 AM IST gap & volume filter)
- * 3. Observation & Range Lock (9:15–9:30 AM) -> Live Probability Ranker (9:30–2:30 PM) -> 3:15 PM Auto-Cutoff.
+ * 3. Observation & Range Lock (9:15–9:30 AM) -> Live Probability Ranker (9:30–2:30 PM) -> 3:05 PM Auto-Cutoff.
  */
 @Service
 public class DailyFunnelOrchestrator {
@@ -135,7 +135,7 @@ public class DailyFunnelOrchestrator {
         if (!now.isBefore(LocalTime.of(9, 30)) && now.isBefore(LocalTime.of(14, 30))) {
             return FunnelStage.LIVE_RANKER;
         }
-        if (!now.isBefore(LocalTime.of(15, 15)) && now.isBefore(LocalTime.of(15, 35))) {
+        if (!now.isBefore(LocalTime.of(15, 5)) && now.isBefore(LocalTime.of(15, 35))) {
             return FunnelStage.AUTO_CUTOFF;
         }
         return FunnelStage.AFTER_HOURS;
@@ -255,9 +255,9 @@ public class DailyFunnelOrchestrator {
     }
 
     /**
-     * 3:15 PM IST Auto-Cutoff before 3:20 PM broker square-off.
+     * 3:05 PM IST Auto-Cutoff ahead of Dhan's 3:10–3:19 PM MIS broker auto-square-off window.
      */
-    @Scheduled(cron = "0 15 15 * * MON-FRI", zone = "Asia/Kolkata")
+    @Scheduled(cron = "0 5 15 * * MON-FRI", zone = "Asia/Kolkata")
     public void triggerAutoCutoff() {
         if (!properties.isEnabled() || !NseCalendarUtil.isTradingDay(LocalDate.now(IST))) return;
         LocalDate today = LocalDate.now(IST);
@@ -265,13 +265,13 @@ public class DailyFunnelOrchestrator {
             return;
         }
         metricsService.recordEvent("FUNNEL", "WARN", "CUTOFF",
-                "3:15 PM Auto-Cutoff reached: halting new intraday signals. Square off open positions before 3:20 PM.");
+                "3:05 PM Auto-Cutoff reached: halting new intraday signals. Square off open MIS positions before 3:10 PM.");
         sseBroadcast.broadcastEvent("funnel_cutoff", Map.of(
                 "timeIst", LocalTime.now(IST).toString(),
-                "message", "3:15 PM Auto-Cutoff: No new entries. Square off before 3:20 PM broker window."
+                "message", "3:05 PM Auto-Cutoff: No new entries. Square off before 3:10–3:19 PM Dhan MIS RMS window."
         ));
         telegramAlertService.sendRawHtmlAlert(
-                "⏰ <b>3:15 PM Auto-Cutoff</b>\nAll new intraday signals halted. Please square off open intraday positions before the 3:20 PM broker auto-square-off window."
+                "⏰ <b>3:05 PM Auto-Cutoff</b>\nAll new intraday signals halted. Please square off open MIS positions before Dhan's 3:10–3:19 PM auto-square-off window."
         );
     }
 
@@ -682,7 +682,7 @@ public class DailyFunnelOrchestrator {
             }
         }
         LocalTime t = nowIst.toLocalTime();
-        boolean marketWindow = !t.isBefore(LocalTime.of(9, 30)) && !t.isAfter(LocalTime.of(15, 15));
+        boolean marketWindow = !t.isBefore(LocalTime.of(9, 30)) && !t.isAfter(LocalTime.of(15, 5));
         if (!marketWindow) {
             return existing;
         }

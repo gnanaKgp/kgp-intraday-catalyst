@@ -7,6 +7,7 @@ import com.catalyst.terminal.model.funnel.*;
 import com.catalyst.terminal.repository.CatalystFilingRepository;
 import com.catalyst.terminal.repository.WatchlistRepository;
 import com.catalyst.terminal.service.PipelineMetricsService;
+import com.catalyst.terminal.service.cost.NseChargeCalculator;
 import com.catalyst.terminal.service.dhan.DhanInstrumentService;
 import com.catalyst.terminal.service.dhan.DhanMarketGateway;
 import org.slf4j.Logger;
@@ -19,8 +20,10 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 /**
- * Zero-lookahead bar-by-bar historical replay backtester using DhanHQ daily and 5-minute intraday candles.
- * Compares generated signals against actual forward price action up to the 3:15 PM IST auto-cutoff.
+ * Zero-lookahead bar-by-bar historical replay backtester using DhanHQ daily and
+ * 5-minute intraday candles.
+ * Compares generated signals against actual forward price action up to the 3:05
+ * PM IST MIS auto-cutoff.
  */
 @Service
 public class BacktestService {
@@ -29,8 +32,12 @@ public class BacktestService {
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm");
     private static final List<String> DEFAULT_SYMBOLS = List.of(
-            "JWL", "RVNL", "BEL", "BDL", "LT", "POWERINDIA", "HDFCBANK", "RELIANCE", "SBIN", "TCS"
-    );
+            "RVNL", "IRFC", "BEL", "BDL", "HAL", "MAZDOCK", "COCHINSHIP", "GRSE", "JWL", "TITAGARH",
+            "POWERINDIA", "ABB", "SIEMENS", "BHEL", "TATAPOWER", "NTPC", "PFC", "RECLTD", "LT", "ADANIPORTS",
+            "TATASTEEL", "JSWSTEEL", "HINDALCO", "VEDL", "SBIN", "BANKBARODA", "CANBK", "PNB", "HDFCBANK", "ICICIBANK",
+            "AXISBANK", "INDUSINDBK", "BAJFINANCE", "TATAMOTORS", "M&M", "MARUTI", "SUNPHARMA", "DRREDDY", "CIPLA",
+            "DIVISLAB",
+            "TCS", "INFY", "HCLTECH", "WIPRO", "TECHM", "RELIANCE", "ONGC", "ADANIENT", "DLF", "TRENT");
 
     private final FunnelProperties funnelProperties;
     private final DhanInstrumentService instrumentService;
@@ -40,6 +47,7 @@ public class BacktestService {
     private final TechnicalIndicatorService indicatorService;
     private final SetupGuardrailService guardrailService;
     private final CompositeScorerService scorerService;
+    private final NseChargeCalculator chargeCalculator = new NseChargeCalculator();
     private PipelineMetricsService metricsService;
 
     @Autowired(required = false)
@@ -55,8 +63,7 @@ public class BacktestService {
             WatchlistRepository watchlistRepository,
             TechnicalIndicatorService indicatorService,
             SetupGuardrailService guardrailService,
-            CompositeScorerService scorerService
-    ) {
+            CompositeScorerService scorerService) {
         this.funnelProperties = funnelProperties;
         this.instrumentService = instrumentService;
         this.marketGateway = marketGateway;
@@ -75,8 +82,9 @@ public class BacktestService {
             from = to;
             to = tmp;
         }
-        if (java.time.temporal.ChronoUnit.DAYS.between(from, to) > 45) {
-            from = to.minusDays(45);
+        // DhanHQ v2 intraday history supports up to 5 years (fetched in <=85-day chunks by DhanMarketGateway)
+        if (java.time.temporal.ChronoUnit.DAYS.between(from, to) > 1825) {
+            from = to.minusDays(1825);
         }
 
         double capital = req.capitalInr() != null && req.capitalInr() >= 1000
@@ -153,7 +161,10 @@ public class BacktestService {
                         catMatch.source(),
                         minScore,
                         capital,
-                        riskPct
+                        riskPct,
+                        req.strategyMode(),
+                        req.targetPct(),
+                        req.stopLossPct()
                 );
 
                 if (outcome.passedTrade() != null) {
@@ -162,6 +173,17 @@ public class BacktestService {
                     filteredSetups.add(outcome.bestFiltered());
                 }
             }
+        }
+
+        if ("SINGLE_BEST_1PCT_DAY".equalsIgnoreCase(req.strategyMode())
+                || "SINGLE_BEST_1PCT_BE_LOCK".equalsIgnoreCase(req.strategyMode())
+                || "V2_SINGLE_1PCT_DAY".equalsIgnoreCase(req.strategyMode())) {
+            Map<LocalDate, BacktestTradeResult> bestPerDay = new TreeMap<>();
+            for (BacktestTradeResult t : passedTrades) {
+                bestPerDay.merge(t.sessionDate(), t, (a, b) ->
+                        b.compositeScore() > a.compositeScore() ? b : a);
+            }
+            passedTrades = new ArrayList<>(bestPerDay.values());
         }
 
         passedTrades.sort(Comparator.comparing(BacktestTradeResult::sessionDate)
@@ -200,6 +222,62 @@ public class BacktestService {
             double capitalInr,
             double riskPct
     ) {
+        return replaySymbolSession(symbol, sectorName, inLiquidUniverse, sessionDate, priorDaily,
+                sessionBars, niftyBarReturns, sectorBarReturns, catalystScore, catalystSide,
+                catalystSource, minCompositeScore, capitalInr, riskPct, null, null, null);
+    }
+
+    SessionReplayOutcome replaySymbolSession(
+            String symbol,
+            String sectorName,
+            boolean inLiquidUniverse,
+            LocalDate sessionDate,
+            List<Candle> priorDaily,
+            List<Candle> sessionBars,
+            Map<Long, Double> niftyBarReturns,
+            Map<Long, Double> sectorBarReturns,
+            int catalystScore,
+            TradeSide catalystSide,
+            String catalystSource,
+            double minCompositeScore,
+            double capitalInr,
+            double riskPct,
+            String strategyMode) {
+        return replaySymbolSession(symbol, sectorName, inLiquidUniverse, sessionDate, priorDaily,
+                sessionBars, niftyBarReturns, sectorBarReturns, catalystScore, catalystSide,
+                catalystSource, minCompositeScore, capitalInr, riskPct, strategyMode, null, null);
+    }
+
+    SessionReplayOutcome replaySymbolSession(
+            String symbol,
+            String sectorName,
+            boolean inLiquidUniverse,
+            LocalDate sessionDate,
+            List<Candle> priorDaily,
+            List<Candle> sessionBars,
+            Map<Long, Double> niftyBarReturns,
+            Map<Long, Double> sectorBarReturns,
+            int catalystScore,
+            TradeSide catalystSide,
+            String catalystSource,
+            double minCompositeScore,
+            double capitalInr,
+            double riskPct,
+            String strategyMode,
+            Double targetPct,
+            Double stopLossPct
+    ) {
+        boolean vwapPullbackMorningNifty = "VWAP_PULLBACK_MORNING_NIFTY".equalsIgnoreCase(strategyMode);
+        boolean singleBest1Pct = "SINGLE_BEST_1PCT_DAY".equalsIgnoreCase(strategyMode);
+        boolean singleBestBeLock = "SINGLE_BEST_1PCT_BE_LOCK".equalsIgnoreCase(strategyMode);
+        boolean v2Single1Pct = "V2_SINGLE_1PCT_DAY".equalsIgnoreCase(strategyMode);
+        boolean morningNiftyFilter = vwapPullbackMorningNifty || singleBest1Pct || singleBestBeLock || v2Single1Pct;
+        double slFraction = (stopLossPct != null && stopLossPct > 0)
+                ? stopLossPct / 100.0
+                : (singleBestBeLock ? 0.0075 : 0.005);
+        double targetFraction = (targetPct != null && targetPct > 0)
+                ? targetPct / 100.0
+                : 0.010;
         if (sessionBars == null || sessionBars.size() < 6 || priorDaily == null || priorDaily.isEmpty()) {
             return new SessionReplayOutcome(null, null);
         }
@@ -232,16 +310,37 @@ public class BacktestService {
             runningHigh = Math.max(runningHigh, bar.high());
             runningLow = Math.min(runningLow, bar.low());
 
-            // Observe 09:15–09:30 without triggering entries; stop entries at 14:30
-            if (barTime.isBefore(LocalTime.of(9, 30)) || !barTime.isBefore(LocalTime.of(14, 30))) {
+            // Observe 09:15–09:30 without triggering entries; stop entries at 11:30 (morning-only) or 14:30
+            LocalTime entryCutoff = morningNiftyFilter ? LocalTime.of(11, 30) : LocalTime.of(14, 30);
+            if (barTime.isBefore(LocalTime.of(9, 30)) || !barTime.isBefore(entryCutoff)) {
                 continue;
             }
 
             double ltp = bar.close();
             double vwap = cumVol > 0 ? TechnicalIndicatorService.round2(cumPv / cumVol) : ltp;
 
+            double stock5mRet = bar.open() > 0 ? ((bar.close() - bar.open()) / bar.open()) * 100.0 : 0.0;
+            double niftyRet = niftyBarReturns.getOrDefault(bar.timestampEpoch(), 0.0);
+            double sectorRet = sectorBarReturns.getOrDefault(bar.timestampEpoch(), niftyRet);
+
             TradeSide side = catalystSide;
-            if (side == TradeSide.NONE) {
+            if (morningNiftyFilter) {
+                double minAtrRatio = (singleBest1Pct || singleBestBeLock || v2Single1Pct) ? 0.020 : 0.015;
+                boolean atrOk = ltp > 0 && (atr14 / ltp) >= minAtrRatio;
+                if (!atrOk) continue;
+                boolean longPullback = ltp > vwap && ltp <= vwap * 1.0035
+                        && bar.low() <= vwap * 1.002 && bar.close() > bar.open()
+                        && niftyRet >= 0.0 && sectorRet >= 0.0 && stock5mRet > niftyRet;
+                boolean shortPullback = ltp < vwap && ltp >= vwap * 0.9965
+                        && bar.high() >= vwap * 0.998 && bar.close() < bar.open()
+                        && niftyRet <= 0.0 && sectorRet <= 0.0 && stock5mRet < niftyRet;
+                if (side == TradeSide.LONG && !longPullback) continue;
+                if (side == TradeSide.SHORT && !shortPullback) continue;
+                if (side == TradeSide.NONE) {
+                    if (longPullback) side = TradeSide.LONG;
+                    else if (shortPullback) side = TradeSide.SHORT;
+                }
+            } else if (side == TradeSide.NONE) {
                 if (ltp > vwap && ltp >= orh) side = TradeSide.LONG;
                 else if (ltp < vwap && ltp <= orl) side = TradeSide.SHORT;
             }
@@ -249,11 +348,9 @@ public class BacktestService {
 
             List<Candle> barsUpToNow = sessionBars.subList(0, i + 1);
             double rvol = indicatorService.computeTimeNormalizedRvol(cumVol, avg20dVol, barTime);
+            if (morningNiftyFilter && rvol < 1.5) continue;
             double rangePos = indicatorService.computeIntradayRangePosition(ltp, runningHigh, runningLow);
             boolean risingVol = indicatorService.isRisingBreakdownOrBreakoutVolume(barsUpToNow);
-            double stock5mRet = bar.open() > 0 ? ((bar.close() - bar.open()) / bar.open()) * 100.0 : 0.0;
-            double niftyRet = niftyBarReturns.getOrDefault(bar.timestampEpoch(), 0.0);
-            double sectorRet = sectorBarReturns.getOrDefault(bar.timestampEpoch(), niftyRet);
 
             double swingLow = indicatorService.findRecentSwingLow(barsUpToNow, 6, runningLow);
             double swingHigh = indicatorService.findRecentSwingHigh(barsUpToNow, 6, runningHigh);
@@ -301,24 +398,32 @@ public class BacktestService {
                     guardEval.atrPenalty()
             );
 
-            ExecutionPlan plan = scalePlan(guardEval.executionPlan(), capitalInr, riskPct);
+            double effectiveComposite = v2Single1Pct
+                    ? scorerService.calculateV2CompositeScore(
+                            side == TradeSide.LONG, ltp, orh, orl, rvol, atr14,
+                            guardEval.status().atrMultiple(), barTime)
+                    : breakdown.compositeTotal();
+
+            ExecutionPlan plan = (singleBest1Pct || singleBestBeLock || v2Single1Pct)
+                    ? buildFixedBarrierPlan(side, ltp, capitalInr, riskPct, slFraction, targetFraction)
+                    : scalePlan(guardEval.executionPlan(), capitalInr, riskPct);
             if (plan == null) continue;
 
-            boolean passedAll = guardEval.status().passed() && breakdown.compositeTotal() >= minCompositeScore;
+            boolean passedAll = guardEval.status().passed() && effectiveComposite >= minCompositeScore;
             if (passedAll) {
                 BacktestTradeResult trade = simulateForwardOutcome(
-                        sessionDate, symbol, sectorName, side, barTime, breakdown.compositeTotal(),
+                        sessionDate, symbol, sectorName, side, barTime, effectiveComposite,
                         catalystScore, catalystSource, rvol, vwap, orh, orl, atr14,
                         guardEval.status().atrMultiple(), plan, sessionBars, i, true,
-                        guardEval.status().disqualificationReasons()
+                        guardEval.status().disqualificationReasons(), singleBestBeLock
                 );
                 return new SessionReplayOutcome(trade, null);
-            } else if (breakdown.compositeTotal() >= 45.0) {
+            } else if (effectiveComposite >= 45.0) {
                 BacktestTradeResult filtered = simulateForwardOutcome(
-                        sessionDate, symbol, sectorName, side, barTime, breakdown.compositeTotal(),
+                        sessionDate, symbol, sectorName, side, barTime, effectiveComposite,
                         catalystScore, catalystSource, rvol, vwap, orh, orl, atr14,
                         guardEval.status().atrMultiple(), plan, sessionBars, i, false,
-                        guardEval.status().disqualificationReasons()
+                        guardEval.status().disqualificationReasons(), singleBestBeLock
                 );
                 if (bestFiltered == null || filtered.compositeScore() > bestFiltered.compositeScore()) {
                     bestFiltered = filtered;
@@ -348,8 +453,8 @@ public class BacktestService {
             List<Candle> sessionBars,
             int entryIndex,
             boolean guardrailsPassed,
-            List<String> guardrailReasons
-    ) {
+            List<String> guardrailReasons,
+            boolean enableBreakevenLock) {
         double entry = plan.entry();
         double sl = plan.stopLoss();
         double target = plan.target();
@@ -363,7 +468,8 @@ public class BacktestService {
         double bestFav = entry;
         double worstAdv = entry;
         double eodClose = sessionBars.stream()
-                .filter(b -> !Instant.ofEpochSecond(b.timestampEpoch()).atZone(IST).toLocalTime().isAfter(LocalTime.of(15, 15)))
+                .filter(b -> !Instant.ofEpochSecond(b.timestampEpoch()).atZone(IST).toLocalTime()
+                        .isAfter(LocalTime.of(15, 5)))
                 .reduce((first, second) -> second)
                 .map(Candle::close)
                 .orElse(sessionBars.get(sessionBars.size() - 1).close());
@@ -372,7 +478,7 @@ public class BacktestService {
         for (int j = entryIndex + 1; j < sessionBars.size(); j++) {
             Candle c = sessionBars.get(j);
             LocalTime t = Instant.ofEpochSecond(c.timestampEpoch()).atZone(IST).toLocalTime();
-            if (t.isAfter(LocalTime.of(15, 15))) {
+            if (t.isAfter(LocalTime.of(15, 5))) {
                 break;
             }
             if (side == TradeSide.LONG) {
@@ -393,6 +499,9 @@ public class BacktestService {
                     exited = true;
                     break;
                 }
+                if (enableBreakevenLock && c.high() >= entry * 1.005) {
+                    sl = Math.max(sl, TechnicalIndicatorService.round2(entry * 1.0005));
+                }
             } else {
                 bestFav = Math.min(bestFav, c.low());
                 worstAdv = Math.max(worstAdv, c.high());
@@ -410,13 +519,15 @@ public class BacktestService {
                     exited = true;
                     break;
                 }
+                if (enableBreakevenLock && c.low() <= entry * 0.995) {
+                    sl = Math.min(sl, TechnicalIndicatorService.round2(entry * 0.9995));
+                }
             }
             exitTime = t.format(TIME_FMT);
             exitPrice = c.close();
         }
 
-        double roundTripCostPct = Math.max(0.0, funnelProperties.getBacktestRoundTripCostPct());
-        double netPnl = computeNetPnl(side, entry, exitPrice, qty, roundTripCostPct);
+        double netPnl = computeExactMisNetPnl(symbol, side, entry, exitPrice, qty, 5.0);
         double pnlInr = TechnicalIndicatorService.round2(netPnl);
         double initialRiskInr = riskPerShare * qty;
         double rRealized = initialRiskInr > 0 ? TechnicalIndicatorService.round2(netPnl / initialRiskInr) : 0.0;
@@ -465,8 +576,7 @@ public class BacktestService {
                 maePct,
                 TechnicalIndicatorService.round2(eodClose),
                 guardrailsPassed,
-                List.copyOf(reasons)
-        );
+                List.copyOf(reasons));
     }
 
     private BacktestSummary buildSummary(
@@ -476,8 +586,7 @@ public class BacktestService {
             int symbolsCount,
             double capitalInr,
             List<BacktestTradeResult> passed,
-            List<BacktestTradeResult> filtered
-    ) {
+            List<BacktestTradeResult> filtered) {
         int wins = 0, losses = 0, targets = 0, sls = 0, timeExits = 0;
         double grossProfit = 0.0, grossLoss = 0.0, netPnl = 0.0, sumR = 0.0;
         double equity = 0.0, peak = 0.0, maxDd = 0.0;
@@ -485,9 +594,12 @@ public class BacktestService {
         for (BacktestTradeResult t : passed) {
             netPnl += t.pnlInr();
             sumR += t.rMultipleRealized();
-            if ("TARGET_HIT".equals(t.outcome())) targets++;
-            else if ("SL_HIT".equals(t.outcome())) sls++;
-            else timeExits++;
+            if ("TARGET_HIT".equals(t.outcome()))
+                targets++;
+            else if ("SL_HIT".equals(t.outcome()))
+                sls++;
+            else
+                timeExits++;
 
             if (t.pnlInr() > 0) {
                 wins++;
@@ -510,7 +622,8 @@ public class BacktestService {
 
         long filteredLosers = filtered.stream().filter(t -> t.pnlInr() < 0).count();
         double filteredLostPct = !filtered.isEmpty()
-                ? TechnicalIndicatorService.round2((filteredLosers * 100.0) / filtered.size()) : 0.0;
+                ? TechnicalIndicatorService.round2((filteredLosers * 100.0) / filtered.size())
+                : 0.0;
 
         return new BacktestSummary(
                 from,
@@ -532,18 +645,60 @@ public class BacktestService {
                 TechnicalIndicatorService.round2(maxDd),
                 filteredLostPct,
                 passed,
-                filtered
-        );
+                filtered);
+    }
+
+
+    private ExecutionPlan buildFixedBarrierPlan(TradeSide side, double entryPrice, double capitalInr, double riskPct,
+            double slPct, double targetPct) {
+        if (side == TradeSide.NONE || entryPrice <= 0)
+            return null;
+        double entry = TechnicalIndicatorService.round2(entryPrice);
+        double stopLoss = TechnicalIndicatorService
+                .round2(side == TradeSide.LONG ? entry * (1.0 - slPct) : entry * (1.0 + slPct));
+        double target = TechnicalIndicatorService
+                .round2(side == TradeSide.LONG ? entry * (1.0 + targetPct) : entry * (1.0 - targetPct));
+        double riskPerShare = TechnicalIndicatorService.round2(Math.abs(entry - stopLoss));
+        double rewardPerShare = TechnicalIndicatorService.round2(Math.abs(target - entry));
+        if (riskPerShare <= 0)
+            return null;
+        double riskInr = TechnicalIndicatorService.round2(capitalInr * (riskPct / 100.0));
+        int riskQty = (int) Math.floor(riskInr / riskPerShare);
+        int max5xQty = (int) Math.floor((capitalInr * 5.0) / entry);
+        int qty = Math.max(1, Math.min(riskQty, max5xQty));
+        double rr = TechnicalIndicatorService.round2(rewardPerShare / riskPerShare);
+        return new ExecutionPlan(side, entry, stopLoss, target, qty, riskInr, riskPerShare, rewardPerShare, rr);
     }
 
     private ExecutionPlan scalePlan(ExecutionPlan base, double capitalInr, double riskPct) {
-        if (base == null || base.riskPerShare() <= 0) return null;
+        if (base == null || base.riskPerShare() <= 0)
+            return null;
         double riskInr = TechnicalIndicatorService.round2(capitalInr * (riskPct / 100.0));
         int qty = (int) Math.floor(riskInr / base.riskPerShare());
         return new ExecutionPlan(
                 base.side(), base.entry(), base.stopLoss(), base.target(),
-                qty, riskInr, base.riskPerShare(), base.rewardPerShare(), base.rrRatio()
-        );
+                qty, riskInr, base.riskPerShare(), base.rewardPerShare(), base.rrRatio());
+    }
+
+    private double computeExactMisNetPnl(String symbol, TradeSide side, double entryPrice, double exitPrice, int qty,
+            double slippageBps) {
+        double buyPrice = side == TradeSide.LONG ? entryPrice : exitPrice;
+        double sellPrice = side == TradeSide.LONG ? exitPrice : entryPrice;
+        var breakdown = chargeCalculator.calculate(
+                new NseChargeCalculator.ChargeRequest(
+                        symbol,
+                        qty,
+                        java.math.BigDecimal.valueOf(buyPrice),
+                        qty,
+                        java.math.BigDecimal.valueOf(sellPrice),
+                        NseChargeCalculator.ProductType.MIS,
+                        NseChargeCalculator.Exchange.NSE,
+                        1,
+                        1,
+                        java.math.BigDecimal.valueOf(slippageBps)),
+                java.math.BigDecimal.valueOf(funnelProperties.getCapitalInr()),
+                java.math.BigDecimal.ZERO);
+        return breakdown.netRealisedPnl().doubleValue();
     }
 
     static double computeNetPnl(TradeSide side, double entryPrice, double exitPrice, int qty, double roundTripCostPct) {
@@ -556,11 +711,11 @@ public class BacktestService {
             String symbol,
             LocalDate sessionDate,
             List<CatalystFilingRecord> filings,
-            Integer assumedCatalystScore
-    ) {
+            Integer assumedCatalystScore) {
         CatalystFilingRecord best = null;
         for (CatalystFilingRecord r : filings) {
-            if (!symbol.equalsIgnoreCase(r.symbol()) || r.evaluatedAt() == null) continue;
+            if (!symbol.equalsIgnoreCase(r.symbol()) || r.evaluatedAt() == null)
+                continue;
             LocalDate fd = r.evaluatedAt().toLocalDate();
             if (fd.equals(sessionDate) || fd.equals(sessionDate.minusDays(1))) {
                 if (best == null || r.catalystScore() > best.catalystScore()) {
@@ -612,19 +767,22 @@ public class BacktestService {
             }
         }
         if (set.isEmpty()) {
-            for (CatalystFilingRecord r : filingRepository.search(from.minusDays(1), to, null, 40, null, null, null, null, 20)) {
+            for (CatalystFilingRecord r : filingRepository.search(from.minusDays(1), to, null, 40, null, null, null,
+                    null, 20)) {
                 set.add(r.symbol().toUpperCase(Locale.ROOT));
             }
             for (var w : watchlistRepository.findAll()) {
                 set.add(w.symbol().toUpperCase(Locale.ROOT));
             }
             set.addAll(DEFAULT_SYMBOLS);
+            set.addAll(instrumentService.getLiquidUniverseSymbols());
         }
-        return set.stream().limit(12).toList();
+        return set.stream().limit(200).toList();
     }
 
-    private record CatalystMatch(int score, TradeSide side, String source) {}
+    private record CatalystMatch(int score, TradeSide side, String source) {
+    }
 
-    public record SessionReplayOutcome(BacktestTradeResult passedTrade, BacktestTradeResult bestFiltered) {}
+    public record SessionReplayOutcome(BacktestTradeResult passedTrade, BacktestTradeResult bestFiltered) {
+    }
 }
-

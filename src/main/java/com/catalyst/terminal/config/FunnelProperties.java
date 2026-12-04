@@ -2,8 +2,55 @@ package com.catalyst.terminal.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+import java.util.List;
+
 @ConfigurationProperties(prefix = "catalyst.funnel")
 public class FunnelProperties {
+
+    public enum EntryOrderType { MARKET, PASSIVE_LIMIT }
+
+    public static class ChampionConfig {
+        private double targetPct = 1.00;
+        private double stopLossPct = 0.50;
+        private String entryStartIst = "09:30";
+        private String entryEndIst = "09:45";
+        private String cutoffIst = "15:05";
+        private double minV2Score = 75.0;
+        private double minProbTargetFirst = 0.45;
+        private List<String> allowedSides = List.of("SHORT");
+        private EntryOrderType entryOrderType = EntryOrderType.MARKET;
+        private double slippageBpsPerSide = 5.0;
+        private int trainMonths = 6;
+        private int testMonths = 2;
+
+        public double getTargetPct() { return targetPct; }
+        public void setTargetPct(double targetPct) { this.targetPct = targetPct; }
+        public double getStopLossPct() { return stopLossPct; }
+        public void setStopLossPct(double stopLossPct) { this.stopLossPct = stopLossPct; }
+        public String getEntryStartIst() { return entryStartIst; }
+        public void setEntryStartIst(String entryStartIst) { this.entryStartIst = entryStartIst; }
+        public String getEntryEndIst() { return entryEndIst; }
+        public void setEntryEndIst(String entryEndIst) { this.entryEndIst = entryEndIst; }
+        public String getCutoffIst() { return cutoffIst; }
+        public void setCutoffIst(String cutoffIst) { this.cutoffIst = cutoffIst; }
+        public double getMinV2Score() { return minV2Score; }
+        public void setMinV2Score(double minV2Score) { this.minV2Score = minV2Score; }
+        public double getMinProbTargetFirst() { return minProbTargetFirst; }
+        public void setMinProbTargetFirst(double minProbTargetFirst) { this.minProbTargetFirst = minProbTargetFirst; }
+        public List<String> getAllowedSides() { return allowedSides; }
+        public void setAllowedSides(List<String> allowedSides) { this.allowedSides = allowedSides; }
+        public EntryOrderType getEntryOrderType() { return entryOrderType; }
+        public void setEntryOrderType(EntryOrderType entryOrderType) { this.entryOrderType = entryOrderType; }
+        public double getSlippageBpsPerSide() { return slippageBpsPerSide; }
+        public void setSlippageBpsPerSide(double slippageBpsPerSide) { this.slippageBpsPerSide = slippageBpsPerSide; }
+        public int getTrainMonths() { return trainMonths; }
+        public void setTrainMonths(int trainMonths) { this.trainMonths = trainMonths; }
+        public int getTestMonths() { return testMonths; }
+        public void setTestMonths(int testMonths) { this.testMonths = testMonths; }
+    }
+
+    private final ChampionConfig champion = new ChampionConfig();
+    public ChampionConfig getChampion() { return champion; }
 
     private boolean enabled = true;
     private long rankIntervalMs = 60000;

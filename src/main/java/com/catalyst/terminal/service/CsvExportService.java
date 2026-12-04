@@ -1,6 +1,8 @@
 package com.catalyst.terminal.service;
 
 import com.catalyst.terminal.model.CatalystFilingRecord;
+import com.catalyst.terminal.model.funnel.BacktestSummary;
+import com.catalyst.terminal.model.funnel.BacktestTradeResult;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
@@ -39,6 +41,58 @@ public class CsvExportService {
                     .append('\n');
         }
         return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    public byte[] exportBacktestResults(BacktestSummary summary, boolean includeFiltered) {
+        StringBuilder sb = new StringBuilder();
+        sb.append('\uFEFF');
+        sb.append("SetupStatus,SessionDate,Symbol,Sector,Side,SignalTimeIST,CompositeScore,CatalystScore,CatalystSource,RVOL,VWAP,ORH,ORL,ATR14,ATRMultiple,EntryPrice,StopLoss,TargetPrice,Quantity,PlannedRR,ExitTimeIST,ExitPrice,Outcome,NetPnlINR,RealizedR,MfePct,MaePct,EodClosePrice,GuardrailsPassed,GuardrailReasons\n");
+
+        if (summary != null) {
+            appendTrades(sb, "PASSED", summary.passedTrades());
+            if (includeFiltered) {
+                appendTrades(sb, "FILTERED", summary.filteredSetups());
+            }
+        }
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static void appendTrades(StringBuilder sb, String status, List<BacktestTradeResult> trades) {
+        if (trades == null) return;
+        for (BacktestTradeResult t : trades) {
+            String reasons = t.guardrailReasons() != null ? String.join(" | ", t.guardrailReasons()) : "";
+            sb.append(status).append(',')
+                    .append(t.sessionDate() != null ? t.sessionDate() : "").append(',')
+                    .append(esc(t.symbol())).append(',')
+                    .append(esc(t.sector())).append(',')
+                    .append(t.side() != null ? t.side().name() : "").append(',')
+                    .append(esc(t.signalTimeIst())).append(',')
+                    .append(fmt(t.compositeScore())).append(',')
+                    .append(t.catalystScore()).append(',')
+                    .append(esc(t.catalystSource())).append(',')
+                    .append(fmt(t.rvol())).append(',')
+                    .append(fmt(t.vwap())).append(',')
+                    .append(fmt(t.orh())).append(',')
+                    .append(fmt(t.orl())).append(',')
+                    .append(fmt(t.atr14())).append(',')
+                    .append(fmt(t.atrMultiple())).append(',')
+                    .append(fmt(t.entryPrice())).append(',')
+                    .append(fmt(t.stopLoss())).append(',')
+                    .append(fmt(t.targetPrice())).append(',')
+                    .append(t.quantity()).append(',')
+                    .append(fmt(t.rrPlanned())).append(',')
+                    .append(esc(t.exitTimeIst())).append(',')
+                    .append(fmt(t.exitPrice())).append(',')
+                    .append(esc(t.outcome())).append(',')
+                    .append(fmt(t.pnlInr())).append(',')
+                    .append(fmt(t.rMultipleRealized())).append(',')
+                    .append(fmt(t.mfePct())).append(',')
+                    .append(fmt(t.maePct())).append(',')
+                    .append(fmt(t.eodClosePrice())).append(',')
+                    .append(t.guardrailsPassed()).append(',')
+                    .append(esc(reasons))
+                    .append('\n');
+        }
     }
 
     private static String fmt(Double val) {
