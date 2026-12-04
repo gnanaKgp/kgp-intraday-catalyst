@@ -17,6 +17,9 @@ public class FunnelProperties {
     private double capitalInr = 100000.0;
     private double riskPerTradePct = 1.0;
     private double backtestRoundTripCostPct = 0.18;
+    private double swingRoundTripCostPct = 0.25;
+    private double swingAccountCapital = 100000.0;
+    private boolean swingBlockWeakMarketEntries = true;
 
     public boolean isEnabled() { return enabled; }
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -42,5 +45,11 @@ public class FunnelProperties {
     public void setRiskPerTradePct(double riskPerTradePct) { this.riskPerTradePct = riskPerTradePct; }
     public double getBacktestRoundTripCostPct() { return backtestRoundTripCostPct; }
     public void setBacktestRoundTripCostPct(double backtestRoundTripCostPct) { this.backtestRoundTripCostPct = backtestRoundTripCostPct; }
+    public double getSwingRoundTripCostPct() { return swingRoundTripCostPct; }
+    public void setSwingRoundTripCostPct(double swingRoundTripCostPct) { this.swingRoundTripCostPct = swingRoundTripCostPct; }
+    public double getSwingAccountCapital() { return swingAccountCapital; }
+    public void setSwingAccountCapital(double swingAccountCapital) { this.swingAccountCapital = swingAccountCapital; }
+    public boolean isSwingBlockWeakMarketEntries() { return swingBlockWeakMarketEntries; }
+    public void setSwingBlockWeakMarketEntries(boolean swingBlockWeakMarketEntries) { this.swingBlockWeakMarketEntries = swingBlockWeakMarketEntries; }
 }
 

@@ -198,8 +198,11 @@ public class DhanMarketGateway {
                 if (res.statusCode() == 200 && res.body() != null) {
                     return objectMapper.readTree(res.body());
                 }
-                if (res.statusCode() == 401 && attempt == 1) {
-                    log.warn("DhanHQ {} returned 401; refreshing token via TOTP...", path);
+                boolean invalidToken = res.statusCode() == 401
+                        || (res.statusCode() == 400 && res.body() != null
+                        && (res.body().contains("DH-906") || res.body().contains("Invalid Token")));
+                if (invalidToken && attempt == 1) {
+                    log.warn("DhanHQ {} returned {} (invalid token); refreshing token via TOTP...", path, res.statusCode());
                     authService.invalidateAndRefresh();
                     continue;
                 }
