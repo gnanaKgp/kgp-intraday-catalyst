@@ -523,6 +523,52 @@ class RollingWalkForwardServiceTest {
         assertTrue(Files.exists(reentryCsv));
     }
 
+    @Test
+    void testsSectorExclusionImpact() throws Exception {
+        Path p = Path.of("nse-intraday-backtest-24m-200syms-1pct.csv");
+        if (!Files.exists(p)) return;
+
+        RollingWalkForwardService svc = createService();
+        FunnelProperties props = new FunnelProperties();
+        var baseCfg = props.getChampion();
+        baseCfg.setEntryStartIst("09:30");
+        baseCfg.setEntryEndIst("09:35");
+        var splits = svc.buildRollingSplits(LocalDate.of(2024, 12, 5), LocalDate.of(2026, 12, 4), 6, 2);
+        Map<String, Map<LocalDate, List<Candle>>> barCache = loadCached5mBars();
+        SessionBarsProvider bars = (sym, date) -> barCache.getOrDefault(sym, Map.of()).getOrDefault(date, List.of());
+
+        List<BacktestTradeResult> all = loadCsv(p);
+        BullishRegimeChecker regime = svc.buildNiftyOrBreadthRegimeChecker(all, 60.0);
+        LocalTime cutoff = LocalTime.parse(baseCfg.getCutoffIst());
+        var delayedStrat = new RollingWalkForwardService.ExitStrategy("Delayed Trail", 1.50, 0.50, 1.00, 0.10);
+
+        List<Map.Entry<String, Set<String>>> filters = List.of(
+                Map.entry("All Sectors (Baseline)", Set.of()),
+                Map.entry("Exclude NIFTY METAL", Set.of("NIFTY METAL")),
+                Map.entry("Exclude METAL + AUTO", Set.of("NIFTY METAL", "NIFTY AUTO"))
+        );
+
+        System.out.println("\n=== SECTOR EXCLUSION IMPACT (DELAYED TRAIL & VARIANT B RE-ENTRY, RAW 5m BARS) ===");
+        System.out.println("Variant                                      | Trades | WR%    | PF@5 | PF@10 | FlatNet@5  | FlatNet@10 | Comp1.5%@5          | CompDD | PosWin");
+        for (var entry : filters) {
+            Set<String> excluded = entry.getValue();
+            List<BacktestTradeResult> filtered = excluded.isEmpty() ? all
+                    : all.stream().filter(t -> t.sector() == null || !excluded.contains(t.sector().toUpperCase(Locale.ROOT))).toList();
+
+            var shortBase = svc.evaluateAllWindows(filtered, splits, baseCfg, EntryOrderType.MARKET, 5.0, bars);
+            var longBase = svc.evaluateLongOnlyWindows(filtered, splits, baseCfg, LocalTime.of(9, 30), LocalTime.of(9, 35), 75.0, 0.45, true, regime, EntryOrderType.MARKET, 5.0, bars);
+            var locked = svc.combineDailyMaxOne(shortBase, longBase);
+
+            var d5 = svc.resimulateExitStrategy(locked, delayedStrat, 5.0, bars, cutoff);
+            var d10 = svc.resimulateExitStrategy(locked, delayedStrat, 10.0, bars, cutoff);
+            printVariantRow(svc, entry.getKey() + " [Delayed]", d5, d10, splits.size());
+
+            var b5 = simulateWithOneReentry(d5, bars, cutoff, 5.0);
+            var b10 = simulateWithOneReentry(d10, bars, cutoff, 10.0);
+            printVariantRow(svc, entry.getKey() + " [Var B]", b5, b10, splits.size());
+        }
+    }
+
     private static void printVariantRow(RollingWalkForwardService svc, String label, List<OosTradeRecord> r5, List<OosTradeRecord> r10, int windows) {
         var m5 = RollingWalkForwardService.computeMetrics(EntryOrderType.MARKET, 5.0, windows, r5, 100000.0);
         var m10 = RollingWalkForwardService.computeMetrics(EntryOrderType.MARKET, 10.0, windows, r10, 100000.0);
