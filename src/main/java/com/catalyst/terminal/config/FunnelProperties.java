@@ -52,6 +52,34 @@ public class FunnelProperties {
     private final ChampionConfig champion = new ChampionConfig();
     public ChampionConfig getChampion() { return champion; }
 
+    public static class LongChampionConfig {
+        private boolean enabled = true;
+        private String entryStartIst = "09:30";
+        private String entryEndIst = "09:45";
+        private double minV2Score = 75.0;
+        private double minProbTargetFirst = 0.45;
+        private boolean longRegimeFilter = true;
+        private double minBullishBreadthPct = 60.0;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getEntryStartIst() { return entryStartIst; }
+        public void setEntryStartIst(String entryStartIst) { this.entryStartIst = entryStartIst; }
+        public String getEntryEndIst() { return entryEndIst; }
+        public void setEntryEndIst(String entryEndIst) { this.entryEndIst = entryEndIst; }
+        public double getMinV2Score() { return minV2Score; }
+        public void setMinV2Score(double minV2Score) { this.minV2Score = minV2Score; }
+        public double getMinProbTargetFirst() { return minProbTargetFirst; }
+        public void setMinProbTargetFirst(double minProbTargetFirst) { this.minProbTargetFirst = minProbTargetFirst; }
+        public boolean isLongRegimeFilter() { return longRegimeFilter; }
+        public void setLongRegimeFilter(boolean longRegimeFilter) { this.longRegimeFilter = longRegimeFilter; }
+        public double getMinBullishBreadthPct() { return minBullishBreadthPct; }
+        public void setMinBullishBreadthPct(double minBullishBreadthPct) { this.minBullishBreadthPct = minBullishBreadthPct; }
+    }
+
+    private final LongChampionConfig longChampion = new LongChampionConfig();
+    public LongChampionConfig getLongChampion() { return longChampion; }
+
     private boolean enabled = true;
     private long rankIntervalMs = 60000;
     private double minCompositeScore = 75.0;

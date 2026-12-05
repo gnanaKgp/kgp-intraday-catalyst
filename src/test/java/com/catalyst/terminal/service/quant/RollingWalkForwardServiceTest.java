@@ -156,6 +156,136 @@ class RollingWalkForwardServiceTest {
         }
     }
 
+    @Test
+    void verifiesDedicatedLongTrainingRegimeGateAndDailyConflictResolution() {
+        TargetFirstProbabilityService probSvc = new TargetFirstProbabilityService();
+        List<BacktestTradeResult> mixed = new ArrayList<>();
+        LocalDate base = LocalDate.of(2024, 12, 10);
+        for (int i = 0; i < 40; i++) {
+            boolean winLong = (i % 2 == 0);
+            mixed.add(new BacktestTradeResult(
+                    base.plusDays(i), "BEL", "NIFTY DEF", TradeSide.LONG, "09:35",
+                    75.0, 0, "NONE", winLong ? 2.5 : 1.1, 200.0, 202.0, 198.0, 7.5, 0.7,
+                    200.0, 199.0, 202.0, 500, 2.0, "10:15", winLong ? 202.0 : 199.0,
+                    winLong ? "TARGET_HIT" : "SL_HIT", winLong ? 900.0 : -550.0, winLong ? 0.9 : -0.55,
+                    1.0, -0.3, 201.0, true, List.of()
+            ));
+            mixed.add(new BacktestTradeResult(
+                    base.plusDays(i), "RVNL", "NIFTY PSE", TradeSide.SHORT, "09:35",
+                    75.0, 0, "NONE", 1.8, 300.0, 302.0, 298.0, 10.0, 0.7,
+                    300.0, 301.5, 297.0, 300, 2.0, "10:15", 301.5,
+                    "SL_HIT", -550.0, -0.55, 0.2, -0.5, 301.0, true, List.of()
+            ));
+        }
+        var longModel = probSvc.trainSideOnly(mixed, TradeSide.LONG);
+        assertEquals(40, longModel.trainingSamples());
+        assertEquals(0.0, longModel.weights()[6], 1e-9);
+
+        RollingWalkForwardService svc = createService();
+        FunnelProperties props = new FunnelProperties();
+        List<WfaWindowSplit> splits = List.of(new WfaWindowSplit(
+                1, LocalDate.of(2024, 12, 5), LocalDate.of(2025, 6, 4),
+                LocalDate.of(2025, 6, 5), LocalDate.of(2025, 8, 4)));
+        List<BacktestTradeResult> withOos = new ArrayList<>(mixed);
+        withOos.add(new BacktestTradeResult(
+                LocalDate.of(2025, 6, 12), "BEL", "NIFTY DEF", TradeSide.LONG, "09:35",
+                75.0, 0, "NONE", 2.8, 200.0, 202.0, 198.0, 7.5, 0.7,
+                200.0, 199.0, 202.0, 500, 2.0, "10:15", 202.0,
+                "TARGET_HIT", 900.0, 0.9, 1.0, -0.2, 201.0, true, List.of()
+        ));
+
+        var blocked = svc.evaluateLongOnlyWindows(withOos, splits, props.getChampion(),
+                LocalTime.of(9, 30), LocalTime.of(9, 45), 75.0, 0.45, true,
+                (d, t) -> false, EntryOrderType.MARKET, 5.0, null);
+        assertEquals(0, blocked.size());
+
+        var allowed = svc.evaluateLongOnlyWindows(withOos, splits, props.getChampion(),
+                LocalTime.of(9, 30), LocalTime.of(9, 45), 75.0, 0.45, true,
+                (d, t) -> true, EntryOrderType.MARKET, 5.0, null);
+        assertEquals(1, allowed.size());
+        assertEquals(TradeSide.LONG, allowed.get(0).side());
+
+        OosTradeRecord shortRec = new OosTradeRecord(1, LocalDate.of(2025, 6, 12), "RVNL", TradeSide.SHORT, "09:35",
+                80.0, 0.52, FillStatus.FILLED, EntryOrderType.MARKET, 300.0, 301.5, 297.0, 300,
+                "10:15", 297.0, "TARGET_HIT", 800.0, 0.8, 3.0);
+        OosTradeRecord longRec = new OosTradeRecord(1, LocalDate.of(2025, 6, 12), "BEL", TradeSide.LONG, "09:40",
+                80.0, 0.61, FillStatus.FILLED, EntryOrderType.MARKET, 200.0, 199.0, 202.0, 500,
+                "10:20", 202.0, "TARGET_HIT", 900.0, 0.9, 3.5);
+        var combined = svc.combineDailyMaxOne(List.of(shortRec), List.of(longRec));
+        assertEquals(1, combined.size());
+        assertEquals("BEL", combined.get(0).symbol());
+        assertEquals(TradeSide.LONG, combined.get(0).side());
+    }
+
+    @Test
+    void runs24MonthShortVsLongVsCombinedBenchmarkIfPresent() throws Exception {
+        Path csvPath = Path.of("nse-intraday-backtest-24m-200syms-1pct.csv");
+        if (!Files.exists(csvPath)) return;
+
+        List<BacktestTradeResult> all = loadCsv(csvPath);
+        Map<String, Map<LocalDate, List<Candle>>> barCache = loadCached5mBars();
+        SessionBarsProvider bars = (sym, date) -> barCache.getOrDefault(sym, Map.of()).getOrDefault(date, List.of());
+
+        RollingWalkForwardService svc = createService();
+        FunnelProperties props = new FunnelProperties();
+        var baseCfg = props.getChampion();
+        var splits = svc.buildRollingSplits(LocalDate.of(2024, 12, 5), LocalDate.of(2026, 12, 4), 6, 2);
+
+        Set<LocalDate> oosDates = new HashSet<>();
+        LocalDate oosStart = splits.get(0).testStart();
+        for (BacktestTradeResult r : all) {
+            if (!r.sessionDate().isBefore(oosStart)) oosDates.add(r.sessionDate());
+        }
+        int totalOosDays = Math.max(1, oosDates.size());
+
+        baseCfg.setEntryStartIst("09:30");
+        baseCfg.setEntryEndIst("09:35");
+        var short5 = svc.evaluateAllWindows(all, splits, baseCfg, EntryOrderType.MARKET, 5.0, bars);
+        var short10 = svc.evaluateAllWindows(all, splits, baseCfg, EntryOrderType.MARKET, 10.0, bars);
+        var short15 = svc.evaluateAllWindows(all, splits, baseCfg, EntryOrderType.MARKET, 15.0, bars);
+
+        BullishRegimeChecker regime = svc.buildNiftyOrBreadthRegimeChecker(all, 60.0);
+
+        var long35_45_5 = svc.evaluateLongOnlyWindows(all, splits, baseCfg, LocalTime.of(9, 30), LocalTime.of(9, 35), 75.0, 0.45, true, regime, EntryOrderType.MARKET, 5.0, bars);
+        var long35_45_10 = svc.evaluateLongOnlyWindows(all, splits, baseCfg, LocalTime.of(9, 30), LocalTime.of(9, 35), 75.0, 0.45, true, regime, EntryOrderType.MARKET, 10.0, bars);
+        var long35_45_15 = svc.evaluateLongOnlyWindows(all, splits, baseCfg, LocalTime.of(9, 30), LocalTime.of(9, 35), 75.0, 0.45, true, regime, EntryOrderType.MARKET, 15.0, bars);
+
+        var long45_45_5 = svc.evaluateLongOnlyWindows(all, splits, baseCfg, LocalTime.of(9, 30), LocalTime.of(9, 45), 75.0, 0.45, true, regime, EntryOrderType.MARKET, 5.0, bars);
+        var long45_45_10 = svc.evaluateLongOnlyWindows(all, splits, baseCfg, LocalTime.of(9, 30), LocalTime.of(9, 45), 75.0, 0.45, true, regime, EntryOrderType.MARKET, 10.0, bars);
+        var long45_45_15 = svc.evaluateLongOnlyWindows(all, splits, baseCfg, LocalTime.of(9, 30), LocalTime.of(9, 45), 75.0, 0.45, true, regime, EntryOrderType.MARKET, 15.0, bars);
+
+        var long45_48_5 = svc.evaluateLongOnlyWindows(all, splits, baseCfg, LocalTime.of(9, 30), LocalTime.of(9, 45), 75.0, 0.48, true, regime, EntryOrderType.MARKET, 5.0, bars);
+        var long45_48_10 = svc.evaluateLongOnlyWindows(all, splits, baseCfg, LocalTime.of(9, 30), LocalTime.of(9, 45), 75.0, 0.48, true, regime, EntryOrderType.MARKET, 10.0, bars);
+        var long45_48_15 = svc.evaluateLongOnlyWindows(all, splits, baseCfg, LocalTime.of(9, 30), LocalTime.of(9, 45), 75.0, 0.48, true, regime, EntryOrderType.MARKET, 15.0, bars);
+
+        var comb5 = svc.combineDailyMaxOne(short5, long45_45_5);
+        var comb10 = svc.combineDailyMaxOne(short10, long45_45_10);
+        var comb15 = svc.combineDailyMaxOne(short15, long45_45_15);
+
+        svc.exportOosCsv(Path.of("nse-intraday-wfa-long-oos.csv"), long45_45_5);
+        svc.exportOosCsv(Path.of("nse-intraday-wfa-combined-oos.csv"), comb5);
+
+        List<PortfolioBenchmarkRow> rows = List.of(
+                svc.computePortfolioRow("SHORT Champion (09:30-09:35, P>0.45)", short5, short10, short15, totalOosDays, splits.size()),
+                svc.computePortfolioRow("LONG Regime (09:30-09:35, P>0.45)", long35_45_5, long35_45_10, long35_45_15, totalOosDays, splits.size()),
+                svc.computePortfolioRow("LONG Regime (09:30-09:45, P>0.45)", long45_45_5, long45_45_10, long45_45_15, totalOosDays, splits.size()),
+                svc.computePortfolioRow("LONG Regime (09:30-09:45, P>0.48)", long45_48_5, long45_48_10, long45_48_15, totalOosDays, splits.size()),
+                svc.computePortfolioRow("COMBINED (SHORT + LONG, max 1/day)", comb5, comb10, comb15, totalOosDays, splits.size())
+        );
+
+        System.out.println("\n=== 24M SHORT vs LONG REGIME vs COMBINED PORTFOLIO (200-SYM CACHE, MARKET) ===");
+        System.out.printf("%-36s | %-6s | %-7s | %-7s | %-5s | %-5s | %-5s | %-10s | %-10s | %-6s | %-6s%n",
+                "Portfolio", "Trades", "Days%", "Win%", "PF5", "PF10", "PF15", "Net5bps", "Net10bps", "MaxDD%", "PosWin");
+        for (PortfolioBenchmarkRow r : rows) {
+            System.out.printf("%-36s | %-6d | %-6.1f%% | %-6.2f%% | %-5.2f | %-5.2f | %-5.2f | %-10.2f | %-10.2f | %-5.2f%% | %d/%d%n",
+                    r.label(), r.trades(), r.pctDaysTraded(), r.winRatePct(),
+                    r.pf5bps(), r.pf10bps(), r.pf15bps(), r.netPnl5bps(), r.netPnl10bps(),
+                    r.maxDdPct(), r.positiveWindows(), r.totalWindows());
+        }
+        assertTrue(Files.exists(Path.of("nse-intraday-wfa-long-oos.csv")));
+        assertTrue(Files.exists(Path.of("nse-intraday-wfa-combined-oos.csv")));
+    }
+
     private static Map<String, Map<LocalDate, List<Candle>>> loadCached5mBars() {
         Map<String, Map<LocalDate, List<Candle>>> result = new HashMap<>();
         Path dir = Path.of("data", "candles");

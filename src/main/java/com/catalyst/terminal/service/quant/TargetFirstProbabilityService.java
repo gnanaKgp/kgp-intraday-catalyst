@@ -10,8 +10,10 @@ import java.util.*;
 
 /**
  * Phase 4: Target-First Probability Model.
- * Uses L2-regularized Logistic Regression on standardized intraday features to estimate
- * P(Target First | X_t) with strict chronological walk-forward validation (no look-ahead bias).
+ * Uses L2-regularized Logistic Regression on standardized intraday features to
+ * estimate
+ * P(Target First | X_t) with strict chronological walk-forward validation (no
+ * look-ahead bias).
  */
 @Service
 public class TargetFirstProbabilityService {
@@ -29,10 +31,9 @@ public class TargetFirstProbabilityService {
             double directionalVwapDistPct,
             double directionalOrbDistPct,
             double minutesSinceOpen,
-            double isLong
-    ) {
+            double isLong) {
         public double[] toArray() {
-            return new double[]{
+            return new double[] {
                     rvol, atrPct, atrMultiple, directionalVwapDistPct,
                     directionalOrbDistPct, minutesSinceOpen, isLong
             };
@@ -45,8 +46,7 @@ public class TargetFirstProbabilityService {
             double[] means,
             double[] stds,
             int trainingSamples,
-            double trainBaseRate
-    ) {
+            double trainBaseRate) {
         public double predictProbability(FeatureVector fv) {
             double[] x = fv.toArray();
             double z = bias;
@@ -61,8 +61,8 @@ public class TargetFirstProbabilityService {
     public record WalkForwardTrade(
             BacktestTradeResult trade,
             double predictedProbability,
-            boolean selected
-    ) {}
+            boolean selected) {
+    }
 
     public record WalkForwardSummary(
             int totalInputTrades,
@@ -80,8 +80,8 @@ public class TargetFirstProbabilityService {
             double selectedProfitFactor,
             double selectedAvgR,
             double brierScore,
-            List<WalkForwardTrade> selectedDetails
-    ) {}
+            List<WalkForwardTrade> selectedDetails) {
+    }
 
     public FeatureVector extractFeatures(BacktestTradeResult t) {
         double entry = Math.max(1e-6, t.entryPrice());
@@ -96,6 +96,22 @@ public class TargetFirstProbabilityService {
     }
 
     public TrainedModel train(List<BacktestTradeResult> trainSet) {
+        return trainInternal(trainSet, NUM_FEATURES);
+    }
+
+    /**
+     * Trains a dedicated side-specific model (e.g., LONG-only) using the 6 active
+     * features
+     * (excluding isLong since it is constant for a single side).
+     */
+    public TrainedModel trainSideOnly(List<BacktestTradeResult> trainSet, TradeSide requiredSide) {
+        List<BacktestTradeResult> sideOnly = trainSet.stream()
+                .filter(t -> t.side() == requiredSide)
+                .toList();
+        return trainInternal(sideOnly, NUM_FEATURES - 1);
+    }
+
+    private TrainedModel trainInternal(List<BacktestTradeResult> trainSet, int activeFeatures) {
         int n = trainSet.size();
         double[][] rawX = new double[n][NUM_FEATURES];
         double[] y = new double[n];
@@ -106,14 +122,16 @@ public class TargetFirstProbabilityService {
             rawX[i] = extractFeatures(t).toArray();
             boolean targetFirst = "TARGET_HIT".equals(t.outcome());
             y[i] = targetFirst ? 1.0 : 0.0;
-            if (targetFirst) positives++;
+            if (targetFirst)
+                positives++;
         }
 
         double[] means = new double[NUM_FEATURES];
         double[] stds = new double[NUM_FEATURES];
         for (int j = 0; j < NUM_FEATURES; j++) {
             double sum = 0.0;
-            for (int i = 0; i < n; i++) sum += rawX[i][j];
+            for (int i = 0; i < n; i++)
+                sum += rawX[i][j];
             means[j] = n > 0 ? sum / n : 0.0;
 
             double sq = 0.0;
@@ -127,7 +145,7 @@ public class TargetFirstProbabilityService {
 
         double[][] normX = new double[n][NUM_FEATURES];
         for (int i = 0; i < n; i++) {
-            for (int j = 0; j < NUM_FEATURES; j++) {
+            for (int j = 0; j < activeFeatures; j++) {
                 normX[i][j] = (rawX[i][j] - means[j]) / stds[j];
             }
         }
@@ -141,18 +159,18 @@ public class TargetFirstProbabilityService {
             double gradB = 0.0;
             for (int i = 0; i < n; i++) {
                 double z = bias;
-                for (int j = 0; j < NUM_FEATURES; j++) {
+                for (int j = 0; j < activeFeatures; j++) {
                     z += weights[j] * normX[i][j];
                 }
                 double pred = sigmoid(z);
                 double err = pred - y[i];
                 gradB += err;
-                for (int j = 0; j < NUM_FEATURES; j++) {
+                for (int j = 0; j < activeFeatures; j++) {
                     gradW[j] += err * normX[i][j];
                 }
             }
             bias -= LEARNING_RATE * (gradB / Math.max(1, n));
-            for (int j = 0; j < NUM_FEATURES; j++) {
+            for (int j = 0; j < activeFeatures; j++) {
                 double reg = (L2_LAMBDA / Math.max(1, n)) * weights[j];
                 weights[j] -= LEARNING_RATE * ((gradW[j] / Math.max(1, n)) + reg);
             }
@@ -168,13 +186,11 @@ public class TargetFirstProbabilityService {
     public WalkForwardSummary evaluateWalkForward(
             List<BacktestTradeResult> allTrades,
             int minTrainSamples,
-            double probabilityThreshold
-    ) {
+            double probabilityThreshold) {
         if (allTrades == null || allTrades.size() <= minTrainSamples) {
             return new WalkForwardSummary(
                     allTrades != null ? allTrades.size() : 0, minTrainSamples, 0,
-                    probabilityThreshold, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, List.of()
-            );
+                    probabilityThreshold, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, List.of());
         }
 
         List<BacktestTradeResult> sorted = new ArrayList<>(allTrades);
@@ -210,14 +226,16 @@ public class TargetFirstProbabilityService {
                 brierSum += (prob - actualTarget) * (prob - actualTarget);
 
                 oosCount++;
-                if (t.pnlInr() > 0) baselineWins++;
+                if (t.pnlInr() > 0)
+                    baselineWins++;
                 baselineNetPnl += t.pnlInr();
 
                 if (prob > probabilityThreshold) {
                     selCount++;
                     selNetPnl += t.pnlInr();
                     selSumR += t.rMultipleRealized();
-                    if ("TARGET_HIT".equals(t.outcome())) selTargets++;
+                    if ("TARGET_HIT".equals(t.outcome()))
+                        selTargets++;
                     if (t.pnlInr() > 0) {
                         selWins++;
                         selGrossProfit += t.pnlInr();
@@ -241,8 +259,7 @@ public class TargetFirstProbabilityService {
                 sorted.size(), minTrainSamples, oosCount, probabilityThreshold,
                 selCount, selWins, selLosses, selTargets,
                 selWinRate, baseWinRate, round2(selNetPnl), round2(baselineNetPnl),
-                pf, avgR, brier, selectedDetails
-        );
+                pf, avgR, brier, selectedDetails);
     }
 
     /**
@@ -252,13 +269,12 @@ public class TargetFirstProbabilityService {
     public WalkForwardSummary evaluateWalkForwardMaxOnePerDay(
             List<BacktestTradeResult> allTrades,
             int minTrainSamples,
-            double probabilityThreshold
-    ) {
+            double probabilityThreshold) {
         WalkForwardSummary raw = evaluateWalkForward(allTrades, minTrainSamples, probabilityThreshold);
         Map<java.time.LocalDate, WalkForwardTrade> bestPerDay = new TreeMap<>();
         for (WalkForwardTrade wft : raw.selectedDetails()) {
-            bestPerDay.merge(wft.trade().sessionDate(), wft, (a, b) ->
-                    b.predictedProbability() > a.predictedProbability() ? b : a);
+            bestPerDay.merge(wft.trade().sessionDate(), wft,
+                    (a, b) -> b.predictedProbability() > a.predictedProbability() ? b : a);
         }
         List<WalkForwardTrade> daily = new ArrayList<>(bestPerDay.values());
         int wins = 0, losses = 0, targets = 0;
@@ -267,7 +283,8 @@ public class TargetFirstProbabilityService {
             BacktestTradeResult t = wft.trade();
             netPnl += t.pnlInr();
             sumR += t.rMultipleRealized();
-            if ("TARGET_HIT".equals(t.outcome())) targets++;
+            if ("TARGET_HIT".equals(t.outcome()))
+                targets++;
             if (t.pnlInr() > 0) {
                 wins++;
                 grossProfit += t.pnlInr();
@@ -283,12 +300,12 @@ public class TargetFirstProbabilityService {
         return new WalkForwardSummary(
                 raw.totalInputTrades(), raw.initialTrainWindow(), raw.outOfSampleEvaluated(),
                 probabilityThreshold, n, wins, losses, targets, winRate, raw.baselineOosWinRatePct(),
-                round2(netPnl), raw.baselineOosNetPnlInr(), pf, avgR, raw.brierScore(), daily
-        );
+                round2(netPnl), raw.baselineOosNetPnlInr(), pf, avgR, raw.brierScore(), daily);
     }
 
     private static double parseMinutesSinceOpen(String timeIst) {
-        if (timeIst == null || timeIst.isBlank()) return 60.0;
+        if (timeIst == null || timeIst.isBlank())
+            return 60.0;
         try {
             LocalTime t = LocalTime.parse(timeIst.trim(), TIME_FMT);
             return Math.max(0.0, java.time.Duration.between(LocalTime.of(9, 15), t).toMinutes());
@@ -298,8 +315,10 @@ public class TargetFirstProbabilityService {
     }
 
     private static double sigmoid(double z) {
-        if (z > 35.0) return 1.0 - 1e-15;
-        if (z < -35.0) return 1e-15;
+        if (z > 35.0)
+            return 1.0 - 1e-15;
+        if (z < -35.0)
+            return 1e-15;
         return 1.0 / (1.0 + Math.exp(-z));
     }
 
@@ -311,4 +330,3 @@ public class TargetFirstProbabilityService {
         return Math.round(v * 10000.0) / 10000.0;
     }
 }
-

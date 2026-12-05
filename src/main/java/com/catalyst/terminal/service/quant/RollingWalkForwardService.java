@@ -3,6 +3,7 @@ package com.catalyst.terminal.service.quant;
 import com.catalyst.terminal.config.FunnelProperties;
 import com.catalyst.terminal.config.FunnelProperties.ChampionConfig;
 import com.catalyst.terminal.config.FunnelProperties.EntryOrderType;
+import com.catalyst.terminal.config.FunnelProperties.LongChampionConfig;
 import com.catalyst.terminal.model.funnel.BacktestTradeResult;
 import com.catalyst.terminal.model.funnel.Candle;
 import com.catalyst.terminal.model.funnel.TradeSide;
@@ -45,6 +46,26 @@ public class RollingWalkForwardService {
     public interface SessionBarsProvider {
         List<Candle> getSessionBars(String symbol, LocalDate sessionDate);
     }
+
+    @FunctionalInterface
+    public interface BullishRegimeChecker {
+        boolean isBullish(LocalDate sessionDate, LocalTime signalTime);
+    }
+
+    public record PortfolioBenchmarkRow(
+            String label,
+            int trades,
+            double pctDaysTraded,
+            double winRatePct,
+            double pf5bps,
+            double pf10bps,
+            double pf15bps,
+            double netPnl5bps,
+            double netPnl10bps,
+            double maxDdPct,
+            int positiveWindows,
+            int totalWindows
+    ) {}
 
     public record WfaWindowSplit(int windowId, LocalDate trainStart, LocalDate trainEnd, LocalDate testStart, LocalDate testEnd) {}
 
@@ -153,6 +174,213 @@ public class RollingWalkForwardService {
         }
 
         return new WfaBenchmarkReport(splits, stitchedDefault, table);
+    }
+
+    /**
+     * Evaluates the dedicated 6-feature LONG-only model across rolling 6m/2m windows,
+     * gated by BullishRegimeChecker.
+     */
+    public List<OosTradeRecord> evaluateLongOnlyWindows(
+            List<BacktestTradeResult> allCandidates,
+            List<WfaWindowSplit> splits,
+            ChampionConfig baseCfg,
+            LocalTime entryStart,
+            LocalTime entryEnd,
+            double minV2Score,
+            double minProbTargetFirst,
+            boolean applyRegimeFilter,
+            BullishRegimeChecker regimeChecker,
+            EntryOrderType orderType,
+            double slippageBpsPerSide,
+            SessionBarsProvider barsProvider
+    ) {
+        LocalTime cutoff = LocalTime.parse(baseCfg.getCutoffIst(), TIME_FMT);
+        List<OosTradeRecord> stitched = new ArrayList<>();
+
+        for (WfaWindowSplit split : splits) {
+            List<BacktestTradeResult> trainSlice = allCandidates.stream()
+                    .filter(t -> !t.sessionDate().isBefore(split.trainStart()) && !t.sessionDate().isAfter(split.trainEnd()))
+                    .toList();
+            // Train strictly on Side == LONG (6 active features)
+            TrainedModel longModel = probabilityService.trainSideOnly(trainSlice, TradeSide.LONG);
+            if (longModel.trainingSamples() < 20) continue;
+
+            Map<LocalDate, List<OosCandidate>> byDate = new TreeMap<>();
+            for (BacktestTradeResult c : allCandidates) {
+                if (c.side() != TradeSide.LONG) continue;
+                LocalDate d = c.sessionDate();
+                if (d.isBefore(split.testStart()) || d.isAfter(split.testEnd())) continue;
+
+                LocalTime sigTime = parseTime(c.signalTimeIst());
+                if (sigTime == null || sigTime.isBefore(entryStart) || sigTime.isAfter(entryEnd)) continue;
+
+                if (applyRegimeFilter && regimeChecker != null && !regimeChecker.isBullish(d, sigTime)) {
+                    continue;
+                }
+
+                double v2 = scorerService.calculateV2CompositeScore(
+                        true, c.entryPrice(), c.orh(), c.orl(),
+                        c.rvol(), c.atr14(), c.atrMultiple(), sigTime);
+                if (v2 < minV2Score) continue;
+
+                double prob = longModel.predictProbability(probabilityService.extractFeatures(c));
+                if (prob <= minProbTargetFirst) continue;
+
+                double atrPct = c.entryPrice() > 0 ? (c.atr14() / c.entryPrice()) * 100.0 : 0.0;
+                byDate.computeIfAbsent(d, k -> new ArrayList<>()).add(new OosCandidate(c, v2, prob, atrPct));
+            }
+
+            for (Map.Entry<LocalDate, List<OosCandidate>> e : byDate.entrySet()) {
+                e.getValue().sort(Comparator.comparingDouble(OosCandidate::v2Score).reversed()
+                        .thenComparing(Comparator.comparingDouble(OosCandidate::atrPct).reversed()));
+                OosCandidate best = e.getValue().get(0);
+                stitched.add(simulateTrade(split.windowId(), best, baseCfg, orderType, slippageBpsPerSide, cutoff, barsProvider));
+            }
+        }
+        return stitched;
+    }
+
+    /**
+     * Combines SHORT Champion + LONG Regime trades enforcing max 1 trade/day
+     * (when both qualify on the same day, picks the higher ProbTargetFirst).
+     */
+    public List<OosTradeRecord> combineDailyMaxOne(List<OosTradeRecord> shortTrades, List<OosTradeRecord> longTrades) {
+        Map<LocalDate, OosTradeRecord> daily = new TreeMap<>();
+        for (OosTradeRecord s : shortTrades) {
+            if (s.fillStatus() != FillStatus.FILLED) continue;
+            daily.put(s.sessionDate(), s);
+        }
+        for (OosTradeRecord l : longTrades) {
+            if (l.fillStatus() != FillStatus.FILLED) continue;
+            daily.merge(l.sessionDate(), l, (existing, candidate) ->
+                    candidate.probTargetFirst() > existing.probTargetFirst() ? candidate : existing);
+        }
+        return new ArrayList<>(daily.values());
+    }
+
+    /**
+     * Builds a BullishRegimeChecker preferring Nifty 50 (IDX_I 13) 5m VWAP + 20-DMA if cached,
+     * falling back to cross-sectional 09:30-09:35 morning breadth from candidates.
+     */
+    public BullishRegimeChecker buildNiftyOrBreadthRegimeChecker(
+            List<BacktestTradeResult> allCandidates,
+            double minBreadthPct
+    ) {
+        Map<LocalDate, Boolean> niftyDailyAbove20Dma = loadNiftyDailyBullish(Path.of("data", "candles"));
+        Map<LocalDate, List<Candle>> nifty5mByDate = loadNifty5mByDate(Path.of("data", "candles"));
+
+        // Precompute cross-sectional morning breadth per date as fallback
+        Map<LocalDate, Boolean> breadthBullish = new HashMap<>();
+        Map<LocalDate, List<BacktestTradeResult>> morningByDate = new HashMap<>();
+        for (BacktestTradeResult r : allCandidates) {
+            LocalTime t = parseTime(r.signalTimeIst());
+            if (t != null && !t.isBefore(LocalTime.of(9, 30)) && !t.isAfter(LocalTime.of(9, 35))) {
+                morningByDate.computeIfAbsent(r.sessionDate(), k -> new ArrayList<>()).add(r);
+            }
+        }
+        for (Map.Entry<LocalDate, List<BacktestTradeResult>> e : morningByDate.entrySet()) {
+            long total = e.getValue().size();
+            long longs = e.getValue().stream().filter(r -> r.side() == TradeSide.LONG).count();
+            double longPct = total > 0 ? (longs * 100.0) / total : 0.0;
+            double avgSignedVwap = e.getValue().stream()
+                    .filter(r -> r.vwap() > 0)
+                    .mapToDouble(r -> ((r.entryPrice() - r.vwap()) / r.vwap()) * 100.0)
+                    .average().orElse(0.0);
+            breadthBullish.put(e.getKey(), longPct >= minBreadthPct || avgSignedVwap > 0.0);
+        }
+
+        return (date, sigTime) -> {
+            List<Candle> niftyBars = nifty5mByDate.get(date);
+            Boolean dailyOk = niftyDailyAbove20Dma.get(date);
+            if (niftyBars != null && !niftyBars.isEmpty() && dailyOk != null) {
+                if (!dailyOk) return false;
+                double cumPv = 0.0;
+                long cumV = 0L;
+                double lastClose = 0.0;
+                for (Candle c : niftyBars) {
+                    LocalTime t = Instant.ofEpochSecond(c.timestampEpoch()).atZone(IST).toLocalTime();
+                    if (t.isAfter(sigTime)) break;
+                    double tp = (c.high() + c.low() + c.close()) / 3.0;
+                    long vol = Math.max(1L, c.volume());
+                    cumPv += tp * vol;
+                    cumV += vol;
+                    lastClose = c.close();
+                }
+                double niftyVwap = cumV > 0 ? (cumPv / cumV) : lastClose;
+                return lastClose > 0 && lastClose > niftyVwap;
+            }
+            return breadthBullish.getOrDefault(date, false);
+        };
+    }
+
+    public PortfolioBenchmarkRow computePortfolioRow(
+            String label,
+            List<OosTradeRecord> trades5bps,
+            List<OosTradeRecord> trades10bps,
+            List<OosTradeRecord> trades15bps,
+            int totalOosTradingDays,
+            int totalWindows
+    ) {
+        double capital = properties.getCapitalInr();
+        BenchmarkMetrics m5 = computeMetrics(EntryOrderType.MARKET, 5.0, totalWindows, trades5bps, capital);
+        BenchmarkMetrics m10 = computeMetrics(EntryOrderType.MARKET, 10.0, totalWindows, trades10bps, capital);
+        BenchmarkMetrics m15 = computeMetrics(EntryOrderType.MARKET, 15.0, totalWindows, trades15bps, capital);
+        double pctDays = totalOosTradingDays > 0
+                ? TechnicalIndicatorService.round2((m5.filledTrades() * 100.0) / totalOosTradingDays)
+                : 0.0;
+        return new PortfolioBenchmarkRow(
+                label, m5.filledTrades(), pctDays, m5.winRatePct(),
+                m5.profitFactor(), m10.profitFactor(), m15.profitFactor(),
+                m5.netPnlInr(), m10.netPnlInr(), m5.maxDrawdownPct(),
+                m5.positiveWindows(), totalWindows
+        );
+    }
+
+    private static Map<LocalDate, Boolean> loadNiftyDailyBullish(Path dir) {
+        Map<LocalDate, Boolean> out = new HashMap<>();
+        if (!Files.exists(dir)) return out;
+        try (var stream = Files.newDirectoryStream(dir, "IDX_I_13_D_*.csv")) {
+            for (Path p : stream) {
+                List<Candle> daily = readCandleCsv(p);
+                for (int i = 20; i < daily.size(); i++) {
+                    double sum = 0.0;
+                    for (int k = i - 20; k < i; k++) sum += daily.get(k).close();
+                    double dma20 = sum / 20.0;
+                    LocalDate d = Instant.ofEpochSecond(daily.get(i).timestampEpoch()).atZone(IST).toLocalDate();
+                    out.put(d, daily.get(i - 1).close() > dma20);
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private static Map<LocalDate, List<Candle>> loadNifty5mByDate(Path dir) {
+        Map<LocalDate, List<Candle>> out = new HashMap<>();
+        if (!Files.exists(dir)) return out;
+        try (var stream = Files.newDirectoryStream(dir, "IDX_I_13_5_*.csv")) {
+            for (Path p : stream) {
+                for (Candle c : readCandleCsv(p)) {
+                    LocalDate d = Instant.ofEpochSecond(c.timestampEpoch()).atZone(IST).toLocalDate();
+                    out.computeIfAbsent(d, k -> new ArrayList<>()).add(c);
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private static List<Candle> readCandleCsv(Path file) {
+        List<Candle> list = new ArrayList<>();
+        try (var br = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.isBlank() || line.startsWith("ts,")) continue;
+                String[] p = line.split(",");
+                if (p.length < 6) continue;
+                list.add(new Candle(Long.parseLong(p[0]), Double.parseDouble(p[1]), Double.parseDouble(p[2]),
+                        Double.parseDouble(p[3]), Double.parseDouble(p[4]), Long.parseLong(p[5])));
+            }
+        } catch (Exception ignored) {}
+        return list;
     }
 
     public List<OosTradeRecord> evaluateAllWindows(
