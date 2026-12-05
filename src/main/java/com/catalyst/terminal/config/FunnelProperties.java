@@ -10,8 +10,11 @@ public class FunnelProperties {
     public enum EntryOrderType { MARKET, PASSIVE_LIMIT }
 
     public static class ChampionConfig {
-        private double targetPct = 1.00;
+        private double targetPct = 1.50;
         private double stopLossPct = 0.50;
+        private boolean trailEnabled = true;
+        private double trailTriggerPct = 1.00;
+        private double trailNewSlPct = 0.10;
         private String entryStartIst = "09:30";
         private String entryEndIst = "09:45";
         private String cutoffIst = "15:05";
@@ -27,6 +30,12 @@ public class FunnelProperties {
         public void setTargetPct(double targetPct) { this.targetPct = targetPct; }
         public double getStopLossPct() { return stopLossPct; }
         public void setStopLossPct(double stopLossPct) { this.stopLossPct = stopLossPct; }
+        public boolean isTrailEnabled() { return trailEnabled; }
+        public void setTrailEnabled(boolean trailEnabled) { this.trailEnabled = trailEnabled; }
+        public double getTrailTriggerPct() { return trailTriggerPct; }
+        public void setTrailTriggerPct(double trailTriggerPct) { this.trailTriggerPct = trailTriggerPct; }
+        public double getTrailNewSlPct() { return trailNewSlPct; }
+        public void setTrailNewSlPct(double trailNewSlPct) { this.trailNewSlPct = trailNewSlPct; }
         public String getEntryStartIst() { return entryStartIst; }
         public void setEntryStartIst(String entryStartIst) { this.entryStartIst = entryStartIst; }
         public String getEntryEndIst() { return entryEndIst; }

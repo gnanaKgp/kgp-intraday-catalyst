@@ -92,6 +92,7 @@ public class PaperTradeService {
     private final AtomicReference<PaperTradeRecord> openTrade = new AtomicReference<>();
     private final AtomicReference<LocalDate> lastTradedDate = new AtomicReference<>();
     private final List<PaperTradeRecord> tradeHistory = new CopyOnWriteArrayList<>();
+    private boolean trailActivated = false;
 
     public PaperTradeService(
             FunnelProperties properties,
@@ -179,8 +180,11 @@ public class PaperTradeService {
         }
 
         // Risk-based position sizing capped by live MIS margin
-        double stopLoss = round2(bestCandidate.side() == TradeSide.LONG ? execEntry * 0.995 : execEntry * 1.005);
-        double targetPrice = round2(bestCandidate.side() == TradeSide.LONG ? execEntry * 1.010 : execEntry * 0.990);
+        var cfg = properties.getChampion();
+        double slFrac = cfg.getStopLossPct() / 100.0;
+        double tpFrac = cfg.getTargetPct() / 100.0;
+        double stopLoss = round2(bestCandidate.side() == TradeSide.LONG ? execEntry * (1.0 - slFrac) : execEntry * (1.0 + slFrac));
+        double targetPrice = round2(bestCandidate.side() == TradeSide.LONG ? execEntry * (1.0 + tpFrac) : execEntry * (1.0 - tpFrac));
         double riskPerShare = Math.abs(execEntry - stopLoss);
         double riskBudget = properties.getCapitalInr() * (properties.getRiskPerTradePct() / 100.0);
         int riskQty = riskPerShare > 0 ? (int) Math.floor(riskBudget / riskPerShare) : 0;
@@ -213,13 +217,15 @@ public class PaperTradeService {
         );
         openTrade.set(opened);
         lastTradedDate.set(today);
+        trailActivated = false;
         return opened;
     }
 
     /**
      * Updates the open paper trade against live bid/ask quotes:
      * - Long exits at bestBid; Short exits at bestAsk.
-     * - Enforces clean +1.0% / -0.5% barriers (no premature BE lock) and 15:05 IST hard square-off.
+     * - Enforces configured TP/SL barriers (default +1.5% / -0.5%), optional delayed trail
+     *   (default: move SL to +0.10% once +1.00% MFE is hit), and 15:05 IST hard square-off.
      */
     public synchronized PaperTradeRecord onLiveQuote(DhanQuote quote, LocalTime nowIst) {
         PaperTradeRecord current = openTrade.get();
@@ -237,12 +243,39 @@ public class PaperTradeService {
         boolean targetHit = current.side() == TradeSide.LONG ? exitQuote >= current.targetPrice() : exitQuote <= current.targetPrice();
         boolean cutoffHit = !nowIst.isBefore(HARD_CUTOFF);
 
-        if (!slHit && !targetHit && !cutoffHit) {
-            return current;
+        if (slHit || targetHit || cutoffHit) {
+            String outcome = slHit ? (trailActivated ? "TRAIL_SL_HIT" : "SL_HIT")
+                    : (targetHit ? "TARGET_HIT" : "TIME_EXIT_1505");
+            return closePosition(current, exitQuote, outcome);
         }
 
-        String outcome = slHit ? "SL_HIT" : (targetHit ? "TARGET_HIT" : "TIME_EXIT_1505");
-        return closePosition(current, exitQuote, outcome);
+        var cfg = properties.getChampion();
+        if (cfg.isTrailEnabled() && !trailActivated && cfg.getTrailTriggerPct() > 0) {
+            boolean isLong = current.side() == TradeSide.LONG;
+            double trailTriggerPx = isLong
+                    ? current.entryPrice() * (1.0 + cfg.getTrailTriggerPct() / 100.0)
+                    : current.entryPrice() * (1.0 - cfg.getTrailTriggerPct() / 100.0);
+            if (isLong ? exitQuote >= trailTriggerPx : exitQuote <= trailTriggerPx) {
+                double newSl = round2(isLong
+                        ? current.entryPrice() * (1.0 + cfg.getTrailNewSlPct() / 100.0)
+                        : current.entryPrice() * (1.0 - cfg.getTrailNewSlPct() / 100.0));
+                boolean tightens = isLong ? newSl > current.stopLoss() : newSl < current.stopLoss();
+                if (tightens) {
+                    trailActivated = true;
+                    PaperTradeRecord trailed = new PaperTradeRecord(
+                            current.tradeId(), current.sessionDate(), current.symbol(), current.securityId(),
+                            current.side(), current.state(), current.predictedProbability(), current.actualLeverage(),
+                            current.quantity(), current.entryPrice(), newSl, current.targetPrice(),
+                            current.exitPrice(), current.outcome(), current.grossPnlInr(),
+                            current.totalChargesInr(), current.netPnlInr(), current.rejectionReason(),
+                            current.openedAt(), current.closedAt()
+                    );
+                    openTrade.set(trailed);
+                    return trailed;
+                }
+            }
+        }
+        return current;
     }
 
     public synchronized PaperTradeRecord forceSquareOff(double exitPrice, String reason) {
@@ -280,8 +313,13 @@ public class PaperTradeService {
                 null, current.openedAt(), Instant.now()
         );
         openTrade.set(null);
+        trailActivated = false;
         tradeHistory.add(closed);
         return closed;
+    }
+
+    public synchronized boolean isTrailActivated() {
+        return trailActivated;
     }
 
     public PaperTradeRecord getOpenTrade() {

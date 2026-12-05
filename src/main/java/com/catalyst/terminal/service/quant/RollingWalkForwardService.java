@@ -67,6 +67,23 @@ public class RollingWalkForwardService {
             int totalWindows
     ) {}
 
+    public record ExitStrategy(
+            String label,
+            double targetPct,
+            double slPct,
+            double trailTriggerPct,
+            double trailNewSlPct,
+            double trailTrigger2Pct,
+            double trailNewSl2Pct,
+            double scaleOutPct,
+            double scaleOutTriggerPct,
+            double scaleOutNewSlPct
+    ) {
+        public ExitStrategy(String label, double targetPct, double slPct, double trailTriggerPct, double trailNewSlPct) {
+            this(label, targetPct, slPct, trailTriggerPct, trailNewSlPct, 0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+    }
+
     public record WfaWindowSplit(int windowId, LocalDate trainStart, LocalDate trainEnd, LocalDate testStart, LocalDate testEnd) {}
 
     public record OosTradeRecord(
@@ -311,6 +328,142 @@ public class RollingWalkForwardService {
             }
             return breadthBullish.getOrDefault(date, false);
         };
+    }
+
+    public record CompoundedResult(
+            String label,
+            double riskPctPerTrade,
+            int trades,
+            double startCapital,
+            double endEquity,
+            double netProfitInr,
+            double totalReturnPct,
+            double maxDdPct
+    ) {}
+
+    public CompoundedResult simulateCompounded(String label, List<OosTradeRecord> trades, double startCapital, double riskPctPerTrade) {
+        double equity = startCapital;
+        double peak = startCapital;
+        double maxDdPct = 0.0;
+        int filled = 0;
+        for (OosTradeRecord t : trades) {
+            if (t.fillStatus() != FillStatus.FILLED) continue;
+            filled++;
+            double pnl = equity * (riskPctPerTrade / 100.0) * t.realizedR();
+            equity += pnl;
+            if (equity > peak) peak = equity;
+            double ddPct = peak > 0 ? ((peak - equity) * 100.0) / peak : 0.0;
+            if (ddPct > maxDdPct) maxDdPct = ddPct;
+        }
+        return new CompoundedResult(
+                label, riskPctPerTrade, filled,
+                TechnicalIndicatorService.round2(startCapital),
+                TechnicalIndicatorService.round2(equity),
+                TechnicalIndicatorService.round2(equity - startCapital),
+                TechnicalIndicatorService.round2(((equity - startCapital) * 100.0) / startCapital),
+                TechnicalIndicatorService.round2(maxDdPct)
+        );
+    }
+
+    public void exportCompoundedCsv(Path outPath, List<OosTradeRecord> trades, double startCapital, double riskPctPerTrade) throws IOException {
+        double equity = startCapital;
+        double peak = startCapital;
+        int tradeNo = 0;
+        try (BufferedWriter w = Files.newBufferedWriter(outPath, StandardCharsets.UTF_8)) {
+            w.write('\uFEFF');
+            w.write("TradeNo,WindowId,SessionDate,Symbol,Side,SignalTimeIST,V2Score,ProbTargetFirst,EntryPrice,StopLoss,TargetPrice,CompoundedQty,CompoundedNotionalINR,ExitTimeIST,ExitPrice,Outcome,RealizedR,CompoundedNetPnlINR,EquityAfterTradeINR,DrawdownPct\n");
+            for (OosTradeRecord t : trades) {
+                if (t.fillStatus() != FillStatus.FILLED) continue;
+                tradeNo++;
+                double riskBudget = equity * (riskPctPerTrade / 100.0);
+                double riskPerShare = Math.abs(t.entryPrice() - t.stopLoss());
+                int compQty = riskPerShare > 0 ? Math.max(1, (int) Math.floor(riskBudget / riskPerShare)) : t.quantity();
+                int max5x = t.entryPrice() > 0 ? Math.max(1, (int) Math.floor((equity * 5.0) / t.entryPrice())) : compQty;
+                compQty = Math.min(compQty, max5x);
+                double notional = TechnicalIndicatorService.round2(compQty * t.entryPrice());
+                double compPnl = TechnicalIndicatorService.round2(riskBudget * t.realizedR());
+                equity += compPnl;
+                if (equity > peak) peak = equity;
+                double ddPct = peak > 0 ? TechnicalIndicatorService.round2(((peak - equity) * 100.0) / peak) : 0.0;
+
+                w.write(tradeNo + "," + t.windowId() + "," + t.sessionDate() + "," + t.symbol() + ","
+                        + t.side() + "," + t.signalTimeIst() + "," + t.v2Score() + "," + t.probTargetFirst() + ","
+                        + t.entryPrice() + "," + t.stopLoss() + "," + t.targetPrice() + ","
+                        + compQty + "," + notional + "," + t.exitTimeIst() + "," + t.exitPrice() + ","
+                        + t.outcome() + "," + t.realizedR() + "," + compPnl + ","
+                        + TechnicalIndicatorService.round2(equity) + "," + ddPct + "\n");
+            }
+        }
+    }
+
+    /**
+     * Evaluates COMBINED (SHORT + LONG Regime) allowing up to maxPerDay trades in distinct NSE sectors,
+     * ranked by highest ProbTargetFirst.
+     */
+    public List<OosTradeRecord> evaluateCombinedTopKPerDay(
+            List<BacktestTradeResult> allCandidates,
+            List<WfaWindowSplit> splits,
+            ChampionConfig baseCfg,
+            BullishRegimeChecker regimeChecker,
+            int maxPerDay,
+            boolean distinctSectors,
+            double slippageBpsPerSide,
+            SessionBarsProvider barsProvider
+    ) {
+        LocalTime entryStart = LocalTime.of(9, 30);
+        LocalTime entryEnd = LocalTime.of(9, 35);
+        LocalTime cutoff = LocalTime.parse(baseCfg.getCutoffIst(), TIME_FMT);
+        List<OosTradeRecord> stitched = new ArrayList<>();
+
+        for (WfaWindowSplit split : splits) {
+            List<BacktestTradeResult> trainSlice = allCandidates.stream()
+                    .filter(t -> !t.sessionDate().isBefore(split.trainStart()) && !t.sessionDate().isAfter(split.trainEnd()))
+                    .toList();
+            if (trainSlice.size() < 20) continue;
+
+            TrainedModel shortModel = probabilityService.train(trainSlice);
+            TrainedModel longModel = probabilityService.trainSideOnly(trainSlice, TradeSide.LONG);
+
+            Map<LocalDate, List<OosCandidate>> byDate = new TreeMap<>();
+            for (BacktestTradeResult c : allCandidates) {
+                LocalDate d = c.sessionDate();
+                if (d.isBefore(split.testStart()) || d.isAfter(split.testEnd())) continue;
+                LocalTime sigTime = parseTime(c.signalTimeIst());
+                if (sigTime == null || sigTime.isBefore(entryStart) || sigTime.isAfter(entryEnd)) continue;
+
+                boolean isLong = c.side() == TradeSide.LONG;
+                if (isLong && regimeChecker != null && !regimeChecker.isBullish(d, sigTime)) continue;
+
+                double v2 = scorerService.calculateV2CompositeScore(
+                        isLong, c.entryPrice(), c.orh(), c.orl(),
+                        c.rvol(), c.atr14(), c.atrMultiple(), sigTime);
+                if (v2 < baseCfg.getMinV2Score()) continue;
+
+                TrainedModel model = isLong ? longModel : shortModel;
+                if (model.trainingSamples() < 20) continue;
+                double prob = model.predictProbability(probabilityService.extractFeatures(c));
+                if (prob <= baseCfg.getMinProbTargetFirst()) continue;
+
+                double atrPct = c.entryPrice() > 0 ? (c.atr14() / c.entryPrice()) * 100.0 : 0.0;
+                byDate.computeIfAbsent(d, k -> new ArrayList<>()).add(new OosCandidate(c, v2, prob, atrPct));
+            }
+
+            for (List<OosCandidate> dayList : byDate.values()) {
+                dayList.sort(Comparator.comparingDouble(OosCandidate::prob).reversed()
+                        .thenComparing(Comparator.comparingDouble(OosCandidate::v2Score).reversed()));
+                Set<String> usedSectors = new HashSet<>();
+                int taken = 0;
+                for (OosCandidate cand : dayList) {
+                    if (taken >= maxPerDay) break;
+                    String sec = cand.trade().sector() != null ? cand.trade().sector() : cand.trade().symbol();
+                    if (distinctSectors && !usedSectors.add(sec)) continue;
+                    stitched.add(simulateTrade(split.windowId(), cand, baseCfg, EntryOrderType.MARKET,
+                            slippageBpsPerSide, cutoff, barsProvider));
+                    taken++;
+                }
+            }
+        }
+        return stitched;
     }
 
     public PortfolioBenchmarkRow computePortfolioRow(
@@ -636,6 +789,158 @@ public class RollingWalkForwardService {
                         + t.netPnlInr() + "," + t.realizedR() + "," + t.atrPct() + "\n");
             }
         }
+    }
+
+    public List<OosTradeRecord> resimulateExitStrategy(
+            List<OosTradeRecord> baselineTrades,
+            ExitStrategy strategy,
+            double slippageBpsPerSide,
+            SessionBarsProvider barsProvider,
+            LocalTime cutoff
+    ) {
+        List<OosTradeRecord> out = new ArrayList<>(baselineTrades.size());
+        double capital = properties.getCapitalInr();
+        double riskBudget = capital * (properties.getRiskPerTradePct() / 100.0);
+
+        for (OosTradeRecord t : baselineTrades) {
+            if (t.fillStatus() != FillStatus.FILLED) {
+                out.add(t);
+                continue;
+            }
+            List<Candle> bars = barsProvider != null ? barsProvider.getSessionBars(t.symbol(), t.sessionDate()) : List.of();
+            LocalTime sigTime = parseTime(t.signalTimeIst());
+            int startIdx = (sigTime != null && !bars.isEmpty()) ? findNextBarIndex(bars, sigTime) : -1;
+            if (startIdx < 0) {
+                out.add(t);
+                continue;
+            }
+            double entry = t.entryPrice();
+            boolean isLong = t.side() == TradeSide.LONG;
+            double sl = isLong
+                    ? TechnicalIndicatorService.round2(entry * (1.0 - strategy.slPct() / 100.0))
+                    : TechnicalIndicatorService.round2(entry * (1.0 + strategy.slPct() / 100.0));
+            double tp = isLong
+                    ? TechnicalIndicatorService.round2(entry * (1.0 + strategy.targetPct() / 100.0))
+                    : TechnicalIndicatorService.round2(entry * (1.0 - strategy.targetPct() / 100.0));
+            double trailTriggerPx = isLong
+                    ? entry * (1.0 + strategy.trailTriggerPct() / 100.0)
+                    : entry * (1.0 - strategy.trailTriggerPct() / 100.0);
+            double trailStopPx = isLong
+                    ? TechnicalIndicatorService.round2(entry * (1.0 + strategy.trailNewSlPct() / 100.0))
+                    : TechnicalIndicatorService.round2(entry * (1.0 - strategy.trailNewSlPct() / 100.0));
+            double trailTrigger2Px = isLong
+                    ? entry * (1.0 + strategy.trailTrigger2Pct() / 100.0)
+                    : entry * (1.0 - strategy.trailTrigger2Pct() / 100.0);
+            double trailStop2Px = isLong
+                    ? TechnicalIndicatorService.round2(entry * (1.0 + strategy.trailNewSl2Pct() / 100.0))
+                    : TechnicalIndicatorService.round2(entry * (1.0 - strategy.trailNewSl2Pct() / 100.0));
+            double scaleTriggerPx = isLong
+                    ? TechnicalIndicatorService.round2(entry * (1.0 + strategy.scaleOutTriggerPct() / 100.0))
+                    : TechnicalIndicatorService.round2(entry * (1.0 - strategy.scaleOutTriggerPct() / 100.0));
+            double scaleNewSlPx = isLong
+                    ? TechnicalIndicatorService.round2(entry * (1.0 + strategy.scaleOutNewSlPct() / 100.0))
+                    : TechnicalIndicatorService.round2(entry * (1.0 - strategy.scaleOutNewSlPct() / 100.0));
+
+            double activeSl = sl;
+            int trailStep = 0;
+            boolean scaledOut = false;
+            int totalQty = t.quantity();
+            int qty1 = strategy.scaleOutPct() > 0 ? Math.max(1, (int) Math.round(totalQty * strategy.scaleOutPct())) : 0;
+            int qty2 = totalQty - qty1;
+            double exitPrice = entry;
+            String exitTime = t.signalTimeIst();
+            String outcome = "TIME_EXIT";
+
+            for (int i = startIdx; i < bars.size(); i++) {
+                Candle c = bars.get(i);
+                LocalTime bt = Instant.ofEpochSecond(c.timestampEpoch()).atZone(IST).toLocalTime();
+                if (bt.isAfter(cutoff)) break;
+
+                if (isLong) {
+                    if (c.low() <= activeSl) {
+                        exitPrice = activeSl;
+                        exitTime = bt.format(TIME_FMT);
+                        outcome = scaledOut ? "SCALEOUT_BE" : (trailStep > 0 ? "TRAIL_SL_HIT" : "SL_HIT");
+                        break;
+                    }
+                    if (strategy.scaleOutPct() > 0 && !scaledOut) {
+                        if (c.high() >= scaleTriggerPx) {
+                            scaledOut = true;
+                            activeSl = scaleNewSlPx;
+                            exitPrice = c.close();
+                            exitTime = bt.format(TIME_FMT);
+                            continue;
+                        }
+                    } else if (c.high() >= tp) {
+                        exitPrice = tp;
+                        exitTime = bt.format(TIME_FMT);
+                        outcome = "TARGET_HIT";
+                        break;
+                    }
+                    if (strategy.scaleOutPct() <= 0) {
+                        if (strategy.trailTrigger2Pct() > 0 && trailStep < 2 && c.high() >= trailTrigger2Px) {
+                            trailStep = 2;
+                            activeSl = trailStop2Px;
+                        } else if (strategy.trailTriggerPct() > 0 && trailStep < 1 && c.high() >= trailTriggerPx) {
+                            trailStep = 1;
+                            activeSl = trailStopPx;
+                        }
+                    }
+                } else {
+                    if (c.high() >= activeSl) {
+                        exitPrice = activeSl;
+                        exitTime = bt.format(TIME_FMT);
+                        outcome = scaledOut ? "SCALEOUT_BE" : (trailStep > 0 ? "TRAIL_SL_HIT" : "SL_HIT");
+                        break;
+                    }
+                    if (strategy.scaleOutPct() > 0 && !scaledOut) {
+                        if (c.low() <= scaleTriggerPx) {
+                            scaledOut = true;
+                            activeSl = scaleNewSlPx;
+                            exitPrice = c.close();
+                            exitTime = bt.format(TIME_FMT);
+                            continue;
+                        }
+                    } else if (c.low() <= tp) {
+                        exitPrice = tp;
+                        exitTime = bt.format(TIME_FMT);
+                        outcome = "TARGET_HIT";
+                        break;
+                    }
+                    if (strategy.scaleOutPct() <= 0) {
+                        if (strategy.trailTrigger2Pct() > 0 && trailStep < 2 && c.low() <= trailTrigger2Px) {
+                            trailStep = 2;
+                            activeSl = trailStop2Px;
+                        } else if (strategy.trailTriggerPct() > 0 && trailStep < 1 && c.low() <= trailTriggerPx) {
+                            trailStep = 1;
+                            activeSl = trailStopPx;
+                        }
+                    }
+                }
+                exitPrice = c.close();
+                exitTime = bt.format(TIME_FMT);
+            }
+
+            double netPnl;
+            if (scaledOut && qty1 > 0 && qty2 > 0) {
+                double pnl1 = computeNetPnl(t.symbol(), t.side(), entry, scaleTriggerPx, qty1, slippageBpsPerSide * 2.0, capital);
+                double pnl2 = computeNetPnl(t.symbol(), t.side(), entry, exitPrice, qty2, slippageBpsPerSide * 2.0, capital);
+                netPnl = pnl1 + pnl2;
+            } else {
+                netPnl = computeNetPnl(t.symbol(), t.side(), entry, exitPrice, totalQty, slippageBpsPerSide * 2.0, capital);
+            }
+            if ("TIME_EXIT".equals(outcome)) {
+                outcome = netPnl > 0 ? "TIME_EXIT_WIN" : (netPnl < 0 ? "TIME_EXIT_LOSS" : "TIME_EXIT_FLAT");
+            }
+            double realR = riskBudget > 0 ? TechnicalIndicatorService.round2(netPnl / riskBudget) : 0.0;
+            out.add(new OosTradeRecord(
+                    t.windowId(), t.sessionDate(), t.symbol(), t.side(), t.signalTimeIst(),
+                    t.v2Score(), t.probTargetFirst(), FillStatus.FILLED, t.entryOrderType(),
+                    entry, sl, tp, totalQty, exitTime, TechnicalIndicatorService.round2(exitPrice),
+                    outcome, TechnicalIndicatorService.round2(netPnl), realR, t.atrPct()
+            ));
+        }
+        return out;
     }
 
     private static int findNextBarIndex(List<Candle> bars, LocalTime signalTime) {

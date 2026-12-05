@@ -286,12 +286,150 @@ class RollingWalkForwardServiceTest {
         assertTrue(Files.exists(Path.of("nse-intraday-wfa-combined-oos.csv")));
     }
 
+    @Test
+    void testsProfitRateLeversCompoundingTop2SectorsAnd500Stocks() throws Exception {
+        RollingWalkForwardService svc = createService();
+        FunnelProperties props = new FunnelProperties();
+        var baseCfg = props.getChampion();
+        var splits = svc.buildRollingSplits(LocalDate.of(2024, 12, 5), LocalDate.of(2026, 12, 4), 6, 2);
+        Map<String, Map<LocalDate, List<Candle>>> barCache = loadCached5mBars();
+        SessionBarsProvider bars = (sym, date) -> barCache.getOrDefault(sym, Map.of()).getOrDefault(date, List.of());
+
+        System.out.println("\n=== PROFIT RATE LEVERS (18 OOS MONTHS, 5 bps/side SLIPPAGE) ===");
+        for (String csvName : List.of("nse-intraday-backtest-24m-200syms-1pct.csv", "nse-intraday-backtest-24m-500syms-1pct.csv")) {
+            Path p = Path.of(csvName);
+            if (!Files.exists(p)) continue;
+            List<BacktestTradeResult> all = loadCsv(p);
+            BullishRegimeChecker regime = svc.buildNiftyOrBreadthRegimeChecker(all, 60.0);
+
+            var top1 = svc.evaluateCombinedTopKPerDay(all, splits, baseCfg, regime, 1, true, 5.0, bars);
+            var top2 = svc.evaluateCombinedTopKPerDay(all, splits, baseCfg, regime, 2, true, 5.0, bars);
+
+            String tag = csvName.contains("500syms") ? "500-SYM" : "200-SYM";
+            var m1 = RollingWalkForwardService.computeMetrics(EntryOrderType.MARKET, 5.0, splits.size(), top1, 100000.0);
+            var m2 = RollingWalkForwardService.computeMetrics(EntryOrderType.MARKET, 5.0, splits.size(), top2, 100000.0);
+            System.out.printf("%s COMBINED Max1/Day (Flat 1%%): Trades=%d | WR=%.2f%% | PF=%.2f | Net=Rs %,.0f | MaxDD=%.2f%% | PosWin=%d/%d%n",
+                    tag, m1.filledTrades(), m1.winRatePct(), m1.profitFactor(), m1.netPnlInr(), m1.maxDrawdownPct(), m1.positiveWindows(), m1.totalWindows());
+            System.out.printf("%s COMBINED Max2/Day (Flat 1%%): Trades=%d | WR=%.2f%% | PF=%.2f | Net=Rs %,.0f | MaxDD=%.2f%% | PosWin=%d/%d%n",
+                    tag, m2.filledTrades(), m2.winRatePct(), m2.profitFactor(), m2.netPnlInr(), m2.maxDrawdownPct(), m2.positiveWindows(), m2.totalWindows());
+
+            for (double rPct : new double[]{1.0, 1.5, 2.0, 2.5}) {
+                var c1 = svc.simulateCompounded(tag + " Max1/Day", top1, 100000.0, rPct);
+                System.out.printf("  Compounded %-16s @ %.1f%% risk: End=Rs %,.0f | Net=+Rs %,.0f (%.1f%%) | MaxDD=%.2f%%%n",
+                        c1.label(), rPct, c1.endEquity(), c1.netProfitInr(), c1.totalReturnPct(), c1.maxDdPct());
+            }
+            if (!csvName.contains("500syms")) {
+                Path sweetSpotCsv = Path.of("nse-intraday-wfa-sweetspot-max2-compounded.csv");
+                svc.exportCompoundedCsv(sweetSpotCsv, top2, 100000.0, 1.5);
+                assertTrue(Files.exists(sweetSpotCsv));
+            }
+            for (double rPct : new double[]{1.0, 1.5, 2.0}) {
+                var c2 = svc.simulateCompounded(tag + " Max2/Day", top2, 100000.0, rPct);
+                System.out.printf("  Compounded %-16s @ %.1f%% risk: End=Rs %,.0f | Net=+Rs %,.0f (%.1f%%) | MaxDD=%.2f%%%n",
+                        c2.label(), rPct, c2.endEquity(), c2.netProfitInr(), c2.totalReturnPct(), c2.maxDdPct());
+            }
+        }
+    }
+
+    @Test
+    void testsTrailingStopAndExtendedTargetComparison() throws Exception {
+        Path p = Path.of("nse-intraday-backtest-24m-200syms-1pct.csv");
+        if (!Files.exists(p)) return;
+
+        RollingWalkForwardService svc = createService();
+        FunnelProperties props = new FunnelProperties();
+        var baseCfg = props.getChampion();
+        var splits = svc.buildRollingSplits(LocalDate.of(2024, 12, 5), LocalDate.of(2026, 12, 4), 6, 2);
+        Map<String, Map<LocalDate, List<Candle>>> barCache = loadCached5mBars();
+        SessionBarsProvider bars = (sym, date) -> barCache.getOrDefault(sym, Map.of()).getOrDefault(date, List.of());
+
+        List<BacktestTradeResult> all = loadCsv(p);
+        BullishRegimeChecker regime = svc.buildNiftyOrBreadthRegimeChecker(all, 60.0);
+        var baseline = svc.evaluateCombinedTopKPerDay(all, splits, baseCfg, regime, 2, true, 5.0, bars);
+        LocalTime cutoff = LocalTime.parse(baseCfg.getCutoffIst());
+
+        List<RollingWalkForwardService.ExitStrategy> strategies = List.of(
+                new RollingWalkForwardService.ExitStrategy("Baseline +1.0% / -0.5% (No Trail)", 1.00, 0.50, 0.00, -0.50),
+                new RollingWalkForwardService.ExitStrategy("Trail @ +0.50% -> BE (0%), TP +1.0%", 1.00, 0.50, 0.50, 0.00),
+                new RollingWalkForwardService.ExitStrategy("Trail @ +0.65% -> -0.10%, TP +1.0%", 1.00, 0.50, 0.65, -0.10),
+                new RollingWalkForwardService.ExitStrategy("Trail @ +0.65% -> BE (0%), TP +1.0%", 1.00, 0.50, 0.65, 0.00),
+                new RollingWalkForwardService.ExitStrategy("Extended +1.5% / -0.5% (No Trail)", 1.50, 0.50, 0.00, -0.50),
+                new RollingWalkForwardService.ExitStrategy("Trail @ +0.65% -> BE (0%), TP +1.5%", 1.50, 0.50, 0.65, 0.00),
+                new RollingWalkForwardService.ExitStrategy("Trail @ +0.75% -> +0.25%, TP +1.5%", 1.50, 0.50, 0.75, 0.25)
+        );
+
+        System.out.println("\n=== TRAILING SL & TARGET COMPARISON (200-SYM COMBINED Max2/Day, 18 OOS MONTHS, 5 bps/side) ===");
+        long max2BarsFound = baseline.stream().filter(t -> !bars.getSessionBars(t.symbol(), t.sessionDate()).isEmpty()).count();
+        System.out.printf("BarCache symbols=%d | Max2 baseline trades=%d | BarsFound=%d/%d%n",
+                barCache.size(), baseline.size(), max2BarsFound, baseline.size());
+        for (var strat : strategies) {
+            var res = svc.resimulateExitStrategy(baseline, strat, 5.0, bars, cutoff);
+            var m = RollingWalkForwardService.computeMetrics(EntryOrderType.MARKET, 5.0, splits.size(), res, 100000.0);
+            var comp = svc.simulateCompounded(strat.label(), res, 100000.0, 1.5);
+            double avgR = res.stream().mapToDouble(RollingWalkForwardService.OosTradeRecord::realizedR).average().orElse(0.0);
+            System.out.printf("%-38s | Trades=%d | WR=%.2f%% | AvgR=%.3f | PF=%.2f | FlatNet=Rs %,.0f | Comp1.5%%=Rs %,.0f (+%.1f%%) | MaxDD=%.2f%% | PosWin=%d/%d%n",
+                    strat.label(), m.filledTrades(), m.winRatePct(), avgR, m.profitFactor(), m.netPnlInr(),
+                    comp.endEquity(), comp.totalReturnPct(), comp.maxDdPct(), m.positiveWindows(), m.totalWindows());
+            assertEquals(baseline.size(), res.size());
+        }
+
+        // Also run on the locked 192-trade COMBINED 09:30-09:35 champion (combineDailyMaxOne)
+        baseCfg.setEntryStartIst("09:30");
+        baseCfg.setEntryEndIst("09:35");
+        var shortBase = svc.evaluateAllWindows(all, splits, baseCfg, EntryOrderType.MARKET, 5.0, bars);
+        var longBase = svc.evaluateLongOnlyWindows(all, splits, baseCfg, LocalTime.of(9, 30), LocalTime.of(9, 35), 75.0, 0.45, true, regime, EntryOrderType.MARKET, 5.0, bars);
+        var locked192 = svc.combineDailyMaxOne(shortBase, longBase);
+        long lockedBarsFound = locked192.stream().filter(t -> !bars.getSessionBars(t.symbol(), t.sessionDate()).isEmpty()).count();
+        assertEquals(locked192.size(), lockedBarsFound, "All locked champion trades must have raw 5m bars");
+
+        List<RollingWalkForwardService.ExitStrategy> lockedVariants = List.of(
+                strategies.get(0), // Baseline +1.0% / -0.5% (No Trail)
+                strategies.get(4), // Extended +1.5% / -0.5% (No Trail)
+                strategies.get(6), // Trail @ +0.75% -> +0.25%, TP +1.5%
+                new RollingWalkForwardService.ExitStrategy("ScaleOut 50%@+1.0% + Runner@+1.5% (BE SL)", 1.50, 0.50, 0.0, 0.0, 0.0, 0.0, 0.50, 1.00, 0.00),
+                new RollingWalkForwardService.ExitStrategy("ScaleOut 50%@+1.0% + Runner@+2.0% (BE SL)", 2.00, 0.50, 0.0, 0.0, 0.0, 0.0, 0.50, 1.00, 0.00),
+                new RollingWalkForwardService.ExitStrategy("Delayed Trail @ +1.00% -> +0.10%, TP +1.5%", 1.50, 0.50, 1.00, 0.10),
+                new RollingWalkForwardService.ExitStrategy("Two-Step Trail (+1.0->0%, +1.25->+0.5), TP +1.5%", 1.50, 0.50, 1.00, 0.00, 1.25, 0.50, 0.0, 0.0, 0.0)
+        );
+
+        System.out.printf("\n=== LOCKED COMBINED 09:30-09:35 CHAMPION (MAX 1/DAY, RAW 5m BARS) | Trades=%d | BarsFound=%d/%d ===%n",
+                locked192.size(), lockedBarsFound, locked192.size());
+        System.out.println("Variant                                           | Trades | WR%    | AvgR  | PF@5 | PF@10 | PF@15 | FlatNet@5  | FlatNet@10 | Comp1.5%@5          | FlatDD | CompDD | PosWin");
+        for (var strat : lockedVariants) {
+            var res5 = svc.resimulateExitStrategy(locked192, strat, 5.0, bars, cutoff);
+            var res10 = svc.resimulateExitStrategy(locked192, strat, 10.0, bars, cutoff);
+            var res15 = svc.resimulateExitStrategy(locked192, strat, 15.0, bars, cutoff);
+            var m5 = RollingWalkForwardService.computeMetrics(EntryOrderType.MARKET, 5.0, splits.size(), res5, 100000.0);
+            var m10 = RollingWalkForwardService.computeMetrics(EntryOrderType.MARKET, 10.0, splits.size(), res10, 100000.0);
+            var m15 = RollingWalkForwardService.computeMetrics(EntryOrderType.MARKET, 15.0, splits.size(), res15, 100000.0);
+            var comp5 = svc.simulateCompounded(strat.label(), res5, 100000.0, 1.5);
+
+            double avgR = res5.stream().mapToDouble(RollingWalkForwardService.OosTradeRecord::realizedR).average().orElse(0.0);
+
+            System.out.printf("%-49s | %-6d | %5.2f%% | %5.3f | %4.2f | %5.2f | %5.2f | Rs %,7.0f | Rs %,7.0f | Rs %,7.0f (+%5.1f%%) | %5.2f%% | %5.2f%% | %d/%d%n",
+                    strat.label(), m5.filledTrades(),
+                    m5.winRatePct(), avgR,
+                    m5.profitFactor(), m10.profitFactor(), m15.profitFactor(),
+                    m5.netPnlInr(), m10.netPnlInr(),
+                    comp5.endEquity(), comp5.totalReturnPct(),
+                    m5.maxDrawdownPct(), comp5.maxDdPct(),
+                    m5.positiveWindows(), m5.totalWindows());
+
+            if (strat.label().startsWith("Delayed Trail")) {
+                Path delayedCsv = Path.of("nse-intraday-wfa-delayed-trail-compounded.csv");
+                svc.exportCompoundedCsv(delayedCsv, res5, 100000.0, 1.5);
+                assertTrue(Files.exists(delayedCsv));
+            }
+        }
+    }
+
     private static Map<String, Map<LocalDate, List<Candle>>> loadCached5mBars() {
         Map<String, Map<LocalDate, List<Candle>>> result = new HashMap<>();
         Path dir = Path.of("data", "candles");
         if (!Files.exists(dir)) return result;
 
         TraderDhanProperties dhanProps = new TraderDhanProperties();
+        dhanProps.setEnabled(true);
         DhanInstrumentService instSvc = new DhanInstrumentService(dhanProps, HttpClient::newHttpClient);
         instSvc.ensureLoadedLazily();
 
