@@ -289,6 +289,9 @@ public class BacktestService {
         double atr14 = indicatorService.computeAtr14(priorDaily);
         double avg20dVol = indicatorService.computeAvgDailyVolume(priorDaily, 20);
         double avg20dTurnoverCr = indicatorService.computeAvgDailyTurnoverCr(priorDaily, 20);
+        if (avg20dTurnoverCr < funnelProperties.getMinTurnoverCr()) {
+            return new SessionReplayOutcome(null, null);
+        }
 
         double[] orb = indicatorService.computeOpeningRange15m(sessionBars);
         double orh = orb[0];
@@ -777,7 +780,7 @@ public class BacktestService {
             set.addAll(DEFAULT_SYMBOLS);
             set.addAll(instrumentService.getLiquidUniverseSymbols());
         }
-        return set.stream().limit(200).toList();
+        return set.stream().limit(500).toList();
     }
 
     private record CatalystMatch(int score, TradeSide side, String source) {

@@ -125,8 +125,12 @@ public class DhanMarketGateway {
         if (cached != null && Duration.between(cached.fetchedAt(), Instant.now()).getSeconds() < 45) {
             return cached.candles();
         }
+        Duration intradayDiskTtl = (!com.catalyst.terminal.service.funnel.NseCalendarUtil.isTradingDay(LocalDate.now(IST))
+                || java.time.LocalTime.now(IST).isAfter(java.time.LocalTime.of(15, 35)))
+                ? Duration.ofHours(24)
+                : Duration.ofSeconds(45);
         Optional<List<Candle>> diskHit = diskCache.readIfValid(exchangeSegment, securityId, interval, start, end,
-                Duration.ofSeconds(45));
+                intradayDiskTtl);
         if (diskHit.isPresent()) {
             intradayCache.put(key, new CachedCandles(diskHit.get(), Instant.now()));
             return diskHit.get();

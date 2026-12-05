@@ -125,31 +125,35 @@ class RollingWalkForwardServiceTest {
 
     @Test
     void runs24MonthChampionWfaBenchmarkIfDatasetPresent() throws Exception {
-        Path csvPath = Path.of("nse-intraday-backtest-24m-200syms-1pct.csv");
-        if (!Files.exists(csvPath)) return;
-
-        List<BacktestTradeResult> all = loadCsv(csvPath);
         Map<String, Map<LocalDate, List<Candle>>> barCache = loadCached5mBars();
-
         RollingWalkForwardService svc = createService();
-        WfaBenchmarkReport report = svc.runChampionWalkForward(
-                all, LocalDate.of(2024, 12, 5), LocalDate.of(2026, 12, 4),
-                (sym, date) -> barCache.getOrDefault(sym, Map.of()).getOrDefault(date, List.of())
-        );
 
-        Path outCsv = Path.of("nse-intraday-wfa-champion-oos.csv");
-        svc.exportOosCsv(outCsv, report.stitchedOosTrades());
+        for (String csvName : List.of("nse-intraday-backtest-24m-200syms-1pct.csv", "nse-intraday-backtest-24m-500syms-1pct.csv")) {
+            Path csvPath = Path.of(csvName);
+            if (!Files.exists(csvPath)) continue;
 
-        System.out.println("\n=== 24-MONTH CHAMPION WFA BENCHMARK (SHORT-only | V2>=75 | P>0.45 | 09:30-09:45 | 1/day) ===");
-        System.out.printf("%-14s | %-6s | %-6s | %-6s | %-7s | %-7s | %-7s | %-5s | %-6s | %-11s | %-6s | %-8s%n",
-                "Mode", "Slip/s", "Signal", "Filled", "Fill%", "TgtHit%", "Win%", "PF", "AvgR", "NetPnl(INR)", "MaxDD%", "PosWin");
-        for (BenchmarkMetrics m : report.comparisonTable()) {
-            System.out.printf("%-14s | %-6.0f | %-6d | %-6d | %-6.2f%% | %-6.2f%% | %-6.2f%% | %-5.2f | %-6.2f | %-11.2f | %-5.2f%% | %d/%d%n",
-                    m.orderType(), m.slippageBpsPerSide(), m.attemptedSignals(), m.filledTrades(),
-                    m.fillRatePct(), m.targetHitPct(), m.winRatePct(), m.profitFactor(),
-                    m.avgR(), m.netPnlInr(), m.maxDrawdownPct(), m.positiveWindows(), m.totalWindows());
+            List<BacktestTradeResult> all = loadCsv(csvPath);
+            WfaBenchmarkReport report = svc.runChampionWalkForward(
+                    all, LocalDate.of(2024, 12, 5), LocalDate.of(2026, 12, 4),
+                    (sym, date) -> barCache.getOrDefault(sym, Map.of()).getOrDefault(date, List.of())
+            );
+
+            if (csvName.contains("500syms")) {
+                Path outCsv = Path.of("nse-intraday-wfa-champion-500syms-oos.csv");
+                svc.exportOosCsv(outCsv, report.stitchedOosTrades());
+                assertTrue(Files.exists(outCsv));
+            }
+
+            System.out.println("\n=== 24M CHAMPION WFA (" + csvName + " | SHORT-only | V2>=75 | P>0.45 | 09:30-09:35 | 1/day) ===");
+            System.out.printf("%-14s | %-6s | %-6s | %-6s | %-7s | %-7s | %-7s | %-5s | %-6s | %-11s | %-6s | %-8s%n",
+                    "Mode", "Slip/s", "Signal", "Filled", "Fill%", "TgtHit%", "Win%", "PF", "AvgR", "NetPnl(INR)", "MaxDD%", "PosWin");
+            for (BenchmarkMetrics m : report.comparisonTable()) {
+                System.out.printf("%-14s | %-6.0f | %-6d | %-6d | %-6.2f%% | %-6.2f%% | %-6.2f%% | %-5.2f | %-6.2f | %-11.2f | %-5.2f%% | %d/%d%n",
+                        m.orderType(), m.slippageBpsPerSide(), m.attemptedSignals(), m.filledTrades(),
+                        m.fillRatePct(), m.targetHitPct(), m.winRatePct(), m.profitFactor(),
+                        m.avgR(), m.netPnlInr(), m.maxDrawdownPct(), m.positiveWindows(), m.totalWindows());
+            }
         }
-        assertTrue(Files.exists(outCsv));
     }
 
     private static Map<String, Map<LocalDate, List<Candle>>> loadCached5mBars() {
