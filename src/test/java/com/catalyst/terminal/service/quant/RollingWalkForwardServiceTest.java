@@ -423,6 +423,190 @@ class RollingWalkForwardServiceTest {
         }
     }
 
+    @Test
+    void testsPostSlBounceAuditAndVariants() throws Exception {
+        Path p = Path.of("nse-intraday-backtest-24m-200syms-1pct.csv");
+        if (!Files.exists(p)) return;
+
+        RollingWalkForwardService svc = createService();
+        FunnelProperties props = new FunnelProperties();
+        var baseCfg = props.getChampion();
+        baseCfg.setEntryStartIst("09:30");
+        baseCfg.setEntryEndIst("09:35");
+        var splits = svc.buildRollingSplits(LocalDate.of(2024, 12, 5), LocalDate.of(2026, 12, 4), 6, 2);
+        Map<String, Map<LocalDate, List<Candle>>> barCache = loadCached5mBars();
+        SessionBarsProvider bars = (sym, date) -> barCache.getOrDefault(sym, Map.of()).getOrDefault(date, List.of());
+
+        List<BacktestTradeResult> all = loadCsv(p);
+        BullishRegimeChecker regime = svc.buildNiftyOrBreadthRegimeChecker(all, 60.0);
+        var shortBase = svc.evaluateAllWindows(all, splits, baseCfg, EntryOrderType.MARKET, 5.0, bars);
+        var longBase = svc.evaluateLongOnlyWindows(all, splits, baseCfg, LocalTime.of(9, 30), LocalTime.of(9, 35), 75.0, 0.45, true, regime, EntryOrderType.MARKET, 5.0, bars);
+        var locked192 = svc.combineDailyMaxOne(shortBase, longBase);
+        LocalTime cutoff = LocalTime.parse(baseCfg.getCutoffIst());
+
+        var delayedStrat = new RollingWalkForwardService.ExitStrategy("Delayed Trail (-0.50% SL, +1.00->+0.10, TP +1.5%)", 1.50, 0.50, 1.00, 0.10);
+        var delayed5 = svc.resimulateExitStrategy(locked192, delayedStrat, 5.0, bars, cutoff);
+        var delayed10 = svc.resimulateExitStrategy(locked192, delayedStrat, 10.0, bars, cutoff);
+
+        // 1. Post-SL Bounce Audit on SL_HIT trades
+        List<OosTradeRecord> slTrades = delayed5.stream().filter(t -> "SL_HIT".equals(t.outcome())).toList();
+        int bouncedTo10 = 0, bouncedTo15 = 0;
+        List<Double> bounced15MaePcts = new ArrayList<>();
+        int within065 = 0, within075 = 0, within100 = 0;
+
+        for (OosTradeRecord t : slTrades) {
+            List<Candle> sessionBars = bars.getSessionBars(t.symbol(), t.sessionDate());
+            LocalTime exitTime = LocalTime.parse(t.exitTimeIst());
+            boolean isLong = t.side() == TradeSide.LONG;
+            double entry = t.entryPrice();
+            double tp10 = isLong ? entry * 1.010 : entry * 0.990;
+            double tp15 = isLong ? entry * 1.015 : entry * 0.985;
+
+            boolean hit10 = false, hit15 = false;
+            double maxAdvPct = 0.50; // already hit -0.50% SL
+            for (Candle c : sessionBars) {
+                LocalTime bt = Instant.ofEpochSecond(c.timestampEpoch()).atZone(IST).toLocalTime();
+                if (!bt.isAfter(exitTime) || bt.isAfter(cutoff)) continue;
+                double barAdvPct = isLong
+                        ? Math.max(0.0, ((entry - c.low()) / entry) * 100.0)
+                        : Math.max(0.0, ((c.high() - entry) / entry) * 100.0);
+                maxAdvPct = Math.max(maxAdvPct, barAdvPct);
+
+                if (!hit10 && (isLong ? c.high() >= tp10 : c.low() <= tp10)) hit10 = true;
+                if (!hit15 && (isLong ? c.high() >= tp15 : c.low() <= tp15)) {
+                    hit15 = true;
+                    break;
+                }
+            }
+            if (hit10) bouncedTo10++;
+            if (hit15) {
+                bouncedTo15++;
+                bounced15MaePcts.add(maxAdvPct);
+                if (maxAdvPct <= 0.65) within065++;
+                if (maxAdvPct <= 0.75) within075++;
+                if (maxAdvPct <= 1.00) within100++;
+            }
+        }
+        Collections.sort(bounced15MaePcts);
+        double medianMae = bounced15MaePcts.isEmpty() ? 0.0 : bounced15MaePcts.get(bounced15MaePcts.size() / 2);
+        System.out.printf("\n=== POST-SL BOUNCE AUDIT (SL_HIT=%d / %d trades) ===%n", slTrades.size(), delayed5.size());
+        System.out.printf("Later reached +1.0%% level : %d/%d (%.2f%%)%n", bouncedTo10, slTrades.size(), bouncedTo10 * 100.0 / Math.max(1, slTrades.size()));
+        System.out.printf("Later reached +1.5%% target: %d/%d (%.2f%%) | Median MAE before +1.5%%: -%.2f%%%n",
+                bouncedTo15, slTrades.size(), bouncedTo15 * 100.0 / Math.max(1, slTrades.size()), medianMae);
+        System.out.printf("  Bounced +1.5%% trades staying within: <=0.65%%: %d | <=0.75%%: %d | <=1.00%%: %d%n",
+                within065, within075, within100);
+
+        // 2. Variant A: Wider -0.75% SL (sized to same 1% flat / 1.5% compounded risk)
+        List<OosTradeRecord> lockedWiderQty = locked192.stream().map(t -> {
+            int qty75 = Math.max(1, (int) Math.floor(1000.0 / (t.entryPrice() * 0.0075)));
+            return new OosTradeRecord(t.windowId(), t.sessionDate(), t.symbol(), t.side(), t.signalTimeIst(),
+                    t.v2Score(), t.probTargetFirst(), t.fillStatus(), t.entryOrderType(), t.entryPrice(),
+                    t.stopLoss(), t.targetPrice(), qty75, t.exitTimeIst(), t.exitPrice(), t.outcome(),
+                    t.netPnlInr(), t.realizedR(), t.atrPct());
+        }).toList();
+        var widerStrat = new RollingWalkForwardService.ExitStrategy("Variant A: Wider -0.75% SL (Same Risk)", 1.50, 0.75, 1.00, 0.10);
+        var varA5 = svc.resimulateExitStrategy(lockedWiderQty, widerStrat, 5.0, bars, cutoff);
+        var varA10 = svc.resimulateExitStrategy(lockedWiderQty, widerStrat, 10.0, bars, cutoff);
+
+        // 3. Variant B: 1-Time Re-Entry at original entry if 5m bar closes back through entry before 11:00 IST
+        var varB5 = simulateWithOneReentry(delayed5, bars, cutoff, 5.0);
+        var varB10 = simulateWithOneReentry(delayed10, bars, cutoff, 10.0);
+
+        System.out.println("\n=== ACTIONABLE COMPARISON ON LOCKED 192 TRADES (RAW 5m BARS) ===");
+        System.out.println("Variant                                      | Trades | WR%    | PF@5 | PF@10 | FlatNet@5  | FlatNet@10 | Comp1.5%@5          | CompDD | PosWin");
+        printVariantRow(svc, "Delayed Trail (-0.50% SL, +1.0->+0.1, TP1.5)", delayed5, delayed10, splits.size());
+        printVariantRow(svc, "Variant A: Wider -0.75% SL (Same Risk)", varA5, varA10, splits.size());
+        printVariantRow(svc, "Variant B: 1-Time Re-Entry (<11:00 IST)", varB5, varB10, splits.size());
+
+        Path reentryCsv = Path.of("nse-intraday-wfa-delayed-trail-reentry-compounded.csv");
+        svc.exportCompoundedCsv(reentryCsv, varB5, 100000.0, 1.5);
+        assertTrue(Files.exists(reentryCsv));
+    }
+
+    private static void printVariantRow(RollingWalkForwardService svc, String label, List<OosTradeRecord> r5, List<OosTradeRecord> r10, int windows) {
+        var m5 = RollingWalkForwardService.computeMetrics(EntryOrderType.MARKET, 5.0, windows, r5, 100000.0);
+        var m10 = RollingWalkForwardService.computeMetrics(EntryOrderType.MARKET, 10.0, windows, r10, 100000.0);
+        var comp5 = svc.simulateCompounded(label, r5, 100000.0, 1.5);
+        System.out.printf("%-44s | %-6d | %5.2f%% | %4.2f | %5.2f | Rs %,7.0f | Rs %,7.0f | Rs %,7.0f (+%5.1f%%) | %5.2f%% | %d/%d%n",
+                label, m5.filledTrades(), m5.winRatePct(), m5.profitFactor(), m10.profitFactor(),
+                m5.netPnlInr(), m10.netPnlInr(), comp5.endEquity(), comp5.totalReturnPct(),
+                comp5.maxDdPct(), m5.positiveWindows(), m5.totalWindows());
+    }
+
+    private static List<OosTradeRecord> simulateWithOneReentry(List<OosTradeRecord> baseTrades, SessionBarsProvider bars, LocalTime cutoff, double bpsPerSide) {
+        NseChargeCalculator calc = new NseChargeCalculator();
+        LocalTime reentryDeadline = LocalTime.of(11, 0);
+        List<OosTradeRecord> out = new ArrayList<>(baseTrades.size() + 40);
+
+        for (OosTradeRecord t : baseTrades) {
+            out.add(t);
+            if (!"SL_HIT".equals(t.outcome())) continue;
+
+            List<Candle> sessionBars = bars.getSessionBars(t.symbol(), t.sessionDate());
+            LocalTime exitTime = LocalTime.parse(t.exitTimeIst());
+            boolean isLong = t.side() == TradeSide.LONG;
+            double entry = t.entryPrice();
+
+            int reentryStartIdx = -1;
+            String reentryTimeStr = null;
+            for (int i = 0; i < sessionBars.size(); i++) {
+                Candle c = sessionBars.get(i);
+                LocalTime bt = Instant.ofEpochSecond(c.timestampEpoch()).atZone(IST).toLocalTime();
+                if (!bt.isAfter(exitTime)) continue;
+                if (bt.isAfter(reentryDeadline)) break;
+                if (isLong ? c.close() >= entry : c.close() <= entry) {
+                    reentryStartIdx = i + 1;
+                    reentryTimeStr = bt.toString();
+                    break;
+                }
+            }
+            if (reentryStartIdx < 0 || reentryStartIdx >= sessionBars.size()) continue;
+
+            double activeSl = isLong ? Math.round(entry * 0.995 * 100.0) / 100.0 : Math.round(entry * 1.005 * 100.0) / 100.0;
+            double tp = isLong ? Math.round(entry * 1.015 * 100.0) / 100.0 : Math.round(entry * 0.985 * 100.0) / 100.0;
+            double trailTriggerPx = isLong ? entry * 1.010 : entry * 0.990;
+            double trailStopPx = isLong ? Math.round(entry * 1.001 * 100.0) / 100.0 : Math.round(entry * 0.999 * 100.0) / 100.0;
+            boolean trailed = false;
+            double exitPrice = entry;
+            String exitTimeStr = reentryTimeStr;
+            String outcome = "TIME_EXIT";
+
+            for (int i = reentryStartIdx; i < sessionBars.size(); i++) {
+                Candle c = sessionBars.get(i);
+                LocalTime bt = Instant.ofEpochSecond(c.timestampEpoch()).atZone(IST).toLocalTime();
+                if (bt.isAfter(cutoff)) break;
+                if (isLong) {
+                    if (c.low() <= activeSl) { exitPrice = activeSl; exitTimeStr = bt.toString(); outcome = trailed ? "TRAIL_SL_HIT" : "SL_HIT"; break; }
+                    if (c.high() >= tp) { exitPrice = tp; exitTimeStr = bt.toString(); outcome = "TARGET_HIT"; break; }
+                    if (!trailed && c.high() >= trailTriggerPx) { trailed = true; activeSl = trailStopPx; }
+                } else {
+                    if (c.high() >= activeSl) { exitPrice = activeSl; exitTimeStr = bt.toString(); outcome = trailed ? "TRAIL_SL_HIT" : "SL_HIT"; break; }
+                    if (c.low() <= tp) { exitPrice = tp; exitTimeStr = bt.toString(); outcome = "TARGET_HIT"; break; }
+                    if (!trailed && c.low() <= trailTriggerPx) { trailed = true; activeSl = trailStopPx; }
+                }
+                exitPrice = c.close();
+                exitTimeStr = bt.toString();
+            }
+
+            double buyPx = isLong ? entry : exitPrice;
+            double sellPx = isLong ? exitPrice : entry;
+            double netPnl = calc.calculate(
+                    new NseChargeCalculator.ChargeRequest(t.symbol(), t.quantity(), java.math.BigDecimal.valueOf(buyPx),
+                            t.quantity(), java.math.BigDecimal.valueOf(sellPx),
+                            NseChargeCalculator.ProductType.MIS, NseChargeCalculator.Exchange.NSE, 1, 1,
+                            java.math.BigDecimal.valueOf(bpsPerSide)),
+                    java.math.BigDecimal.valueOf(100000.0), java.math.BigDecimal.ZERO
+            ).netRealisedPnl().doubleValue();
+            if ("TIME_EXIT".equals(outcome)) outcome = netPnl > 0 ? "TIME_EXIT_WIN" : (netPnl < 0 ? "TIME_EXIT_LOSS" : "TIME_EXIT_FLAT");
+            double realR = Math.round((netPnl / 1000.0) * 100.0) / 100.0;
+            out.add(new OosTradeRecord(t.windowId(), t.sessionDate(), t.symbol(), t.side(), reentryTimeStr,
+                    t.v2Score(), t.probTargetFirst(), FillStatus.FILLED, t.entryOrderType(), entry, activeSl, tp,
+                    t.quantity(), exitTimeStr, Math.round(exitPrice * 100.0) / 100.0, outcome,
+                    Math.round(netPnl * 100.0) / 100.0, realR, t.atrPct()));
+        }
+        return out;
+    }
+
     private static Map<String, Map<LocalDate, List<Candle>>> loadCached5mBars() {
         Map<String, Map<LocalDate, List<Candle>>> result = new HashMap<>();
         Path dir = Path.of("data", "candles");
